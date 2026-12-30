@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Touch Assistant</string>
+    <string name="accessibility_label">Touch Assistant floating button</string>
+    <string name="accessibility_description">显示悬浮球与九宫格菜单，并提供返回、主页、最近任务、截图、锁屏等系统操作。不会读取屏幕内容。</string>
+    <string name="channel_alive_name">悬浮球常驻</string>
+    <string name="channel_alive_desc">保持悬浮球不被系统回收</string>
+    <string name="alive_title">悬浮球正在运行</string>
+    <string name="alive_text">点击可暂停或恢复</string>
+    <string name="alive_pause">暂停</string>
+    <string name="alive_resume">恢复</string>
+    <string name="alive_recovering">无障碍掉线了，正在用 Shizuku 自动恢复…</string>
+    <string name="alive_broken_title">悬浮球已掉线</string>
+    <string name="alive_broken_text">无障碍服务被系统关掉了，点这里去重新开启（或用 Shizuku 自愈）</string>
+    <string name="alive_check">自检</string>
+</resources>

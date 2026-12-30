@@ -1,0 +1,714 @@
+package com.local.touchassistant.overlay
+
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PointF
+import android.graphics.Rect
+import android.graphics.RectF
+import android.text.TextPaint
+import android.text.TextUtils
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.animation.PathInterpolator
+import com.local.touchassistant.action.ActionId
+import com.local.touchassistant.action.Glyphs
+import com.local.touchassistant.core.Config
+import com.local.touchassistant.core.CustomGlyph
+import com.local.touchassistant.core.PanelKind
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.sin
+
+/**
+ * 唯一的绘制与手势层：收起时是一个球，展开时是同一块画布长成的九宫格。
+ *
+ * 与原版最大的区别：
+ *  - 不再拆「全屏画布 + 小触摸窗 + 探针窗」三层，窗口尺寸与阶段一一对应；
+ *  - 触摸坐标一律用 rawX/rawY（屏幕坐标），不依赖窗口内坐标换算；
+ *  - 手势只有这一套，不再有 GestureDetector 和自绘计数两套判定互相打架。
+ */
+class FloatingView(
+    context: Context,
+    private val host: Host,
+    /** true = 这块 View 只画面板（独占一个窗口，尺寸固定），false = 只画球 */
+    private val panelOnly: Boolean = false
+) : View(context) {
+
+    interface Host {
+        fun config(): Config
+        fun onBallDrag(centerX: Float, centerY: Float)
+        fun onBallDragEnd()
+        fun onBallTouchDown()
+        fun onIdleHalfHide()
+        fun onBallTap()
+        fun onBallDoubleTap()
+        fun onBallLongPress()
+        fun onCellTap(panel: PanelKind, index: Int)
+        fun onEmptyTap()
+        fun onDismiss()
+        /** 立即归一到收起态（不走收起动画），拖动收尾时用 */
+        fun onDragAbortPanel()
+        fun onPhaseChanged(phase: Phase)
+        fun favoriteIcon(index: Int): Bitmap?
+        fun favoriteLabel(index: Int): String?
+    }
+
+    var phase: Phase = Phase.Collapsed
+        private set
+
+    /** 0 = 收起态（球），1 = 展开态（面板），中间值是动画中的过渡 */
+    var progress: Float = 0f
+        private set
+
+    // 由 OverlayHost 在每次更新窗口前写入
+    private var screen = Rect()
+    private var usable = Rect()
+    private val ballCenter = PointF()
+    private var originX = 0f
+    private var originY = 0f
+    /** 贴边半隐时把球往外画一点（正数=向右移），窗口本身不动 */
+    private var drawOffsetX = 0f
+    /** 半隐程度 0~1：露出越少，球面图标越淡，避免看起来像被切成一半的靶心 */
+    private var halfFrac = 0f
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = android.graphics.Typeface.DEFAULT
+    }
+    private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+
+    private var animator: ValueAnimator? = null
+    private var swapAnimator: ValueAnimator? = null
+    /** 面板间切换的淡入脉冲：0=刚切换，1=稳定 */
+    private var swapPulse = 1f
+    private var pressedCell = -1
+    /** 闲置时的球体不透明度：默认 170，可在设置里调（core/Config.idleAlpha） */
+    private fun idleAlphaCfg(): Float = host.config().idleAlpha.coerceIn(30, 255).toFloat()
+    private var idleAlpha = 255f
+    private var lastPanel: PanelKind = PanelKind.ACTIONS
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+
+    /**
+     * 闲置检测不再用一次性 postDelayed（任何一次 phase 顺序/取消的疏漏都会让它永远不再触发，
+     * 表现就是"半透明和贴边半隐时好时坏"）。改成 500ms 自循环的 ticker：
+     * 只在「收起态 + 到了闲置点」时动作，动作一次就把 idleAt 顶到 MAX，等下次交互再重置。
+     */
+    private var idleAt = Long.MAX_VALUE
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (phase is Phase.Collapsed && idleAt != Long.MAX_VALUE &&
+                SystemClock.uptimeMillis() >= idleAt
+            ) {
+                applyIdleLook()
+            }
+            handler.postDelayed(this, 500)
+        }
+    }
+
+    private fun applyIdleLook() {
+        idleAt = Long.MAX_VALUE
+        val cfg = host.config()
+        if (cfg.dimWhenIdle && idleAlpha > idleAlphaCfg()) {
+            idleAlpha = idleAlphaCfg()
+            invalidate()
+        }
+        if (cfg.halfHideOnIdle) host.onIdleHalfHide()
+    }
+    private val longPressRunnable = Runnable {
+        if (phase is Phase.Collapsed && !dragging && !longPressFired) {
+            longPressFired = true
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            host.onBallLongPress()
+        }
+    }
+
+    // 手势中间变量
+    private var dragging = false
+    private var longPressFired = false
+    /** 最近一次拖动结束的时间：抬起后极短时间内的那一下不当作点击，避免"拖完顺手把面板点开" */
+    private var dragEndedAt = 0L
+    /** 按在球外的空白区：这一整条手势都不响应（返回 false 拦不住后续事件，只能自己吞掉） */
+    private var ignoreGesture = false
+    /** 拖动看门狗：窗口跟着手指跑，偶尔会被系统掐掉后续事件，太久没 MOVE 就当作松手收尾 */
+    private val dragWatchdog = Runnable { if (dragging) endDrag() }
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var ballStartX = 0f
+    private var ballStartY = 0f
+    private var pendingTap: Runnable? = null
+
+    // ---- 对外接口 ----
+
+    fun updateGeometry(
+        screen: Rect,
+        usable: Rect,
+        ballCenter: PointF,
+        originX: Float,
+        originY: Float,
+        drawOffsetX: Float = 0f,
+        halfFrac: Float = 0f
+    ) {
+        this.drawOffsetX = drawOffsetX
+        this.halfFrac = halfFrac
+        this.screen.set(screen)
+        this.usable.set(usable)
+        this.ballCenter.set(ballCenter)
+        this.originX = originX
+        this.originY = originY
+        invalidate()
+    }
+
+    /** 面板窗口里直接以"已展开"状态出现，不走 0→1 动画（窗口尺寸本来就是面板大小） */
+    fun showPanelStatic(kind: PanelKind) {
+        lastPanel = kind
+        phase = Phase.Open(kind)
+        progress = 1f
+        invalidate()
+    }
+
+    fun open(kind: PanelKind) {
+        lastPanel = kind
+        val current = phase
+        if (current is Phase.Open && current.kind == kind) return
+        swapPulse = 1f
+        animateTo(1f, Phase.Opening(kind)) { setPhase(Phase.Open(kind)) }
+    }
+
+    /** 已展开时在两个面板之间原地切换（原版这里会直接失效，点收藏没反应） */
+    fun switchPanel(kind: PanelKind) {
+        val current = phase
+        if (current is Phase.Open && current.kind == kind) return
+        lastPanel = kind
+        if (current !is Phase.Open) {
+            open(kind)
+            return
+        }
+        setPhase(Phase.Open(kind))
+        pressedCell = -1
+        swapAnimator?.cancel()
+        val anim = ValueAnimator.ofFloat(0f, 1f)
+        anim.duration = 170
+        anim.interpolator = PathInterpolator(0.2f, 0.8f, 0.2f, 1f)
+        anim.addUpdateListener {
+            swapPulse = it.animatedValue as Float
+            invalidate()
+        }
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                swapPulse = 1f
+                invalidate()
+            }
+        })
+        swapAnimator = anim
+        anim.start()
+    }
+
+    fun close() {
+        val kind = phase.panelKind ?: lastPanel
+        animateTo(0f, Phase.Closing(kind)) { setPhase(Phase.Collapsed) }
+    }
+
+    /** 配置变化 / 屏幕变化 / 服务销毁时强制归零，保证永远不会停在中间态 */
+    fun resetToCollapsed() {
+        animator?.cancel()
+        animator = null
+        swapAnimator?.cancel()
+        swapAnimator = null
+        swapPulse = 1f
+        progress = 0f
+        pressedCell = -1
+        setPhase(Phase.Collapsed)
+        invalidate()
+    }
+
+    val isExpandedOrExpanding: Boolean get() = phase.isOpenish
+
+    // ---- 尺寸与几何 ----
+
+    private val density: Float get() = resources.displayMetrics.density
+
+    private fun dp(v: Int): Float = v * density
+
+    private fun ballSize(): Float = dp(host.config().ballSizeDp)
+
+    private fun panelSize(): Float = dp(host.config().panelSizeDp)
+
+    private fun lerpColor(from: Int, to: Int, t: Float): Int = Color.argb(
+        lerp(Color.alpha(from).toFloat(), Color.alpha(to).toFloat(), t).toInt(),
+        lerp(Color.red(from).toFloat(), Color.red(to).toFloat(), t).toInt(),
+        lerp(Color.green(from).toFloat(), Color.green(to).toFloat(), t).toInt(),
+        lerp(Color.blue(from).toFloat(), Color.blue(to).toFloat(), t).toInt()
+    )
+
+    /** 展开后的面板矩形：以球心为中心，夹在安全区内 */
+    fun panelRect(target: RectF = RectF()): RectF {
+        val size = panelSize()
+        val half = size / 2f
+        val minX = usable.left + size * 0f
+        val maxX = usable.right.toFloat()
+        var left = (ballCenter.x - half).coerceIn(minX, (maxX - size).coerceAtLeast(minX))
+        var top = (ballCenter.y - half).coerceIn(
+            usable.top.toFloat(),
+            (usable.bottom - size).toFloat().coerceAtLeast(usable.top.toFloat())
+        )
+        // 安全区比面板还小时，退化成贴边
+        if (left + size > maxX) left = maxX - size
+        if (top + size > usable.bottom) top = usable.bottom - size
+        target.set(left, top, left + size, top + size)
+        return target
+    }
+
+    private fun cellEdge(size: Float): Float = size * 0.062f
+
+    /** 命中测试，入参是屏幕坐标 */
+    private fun cellAt(sx: Float, sy: Float): Int {
+        val rect = panelRect()
+        if (!rect.contains(sx, sy)) return -1
+        val pad = cellEdge(rect.width())
+        val cell = (rect.width() - pad * 2f) / 3f
+        val col = ((sx - rect.left - pad) / cell).toInt().coerceIn(0, 2)
+        val row = ((sy - rect.top - pad) / cell).toInt().coerceIn(0, 2)
+        return row * 3 + col
+    }
+
+    // ---- 绘制 ----
+
+    override fun onDraw(canvas: Canvas) {
+        canvas.save()
+        canvas.translate(-originX + drawOffsetX, -originY)
+        val cfg = host.config()
+        val ball = ballSize()
+        val panel = panelSize()
+        // 面板和球现在是两个独立窗口：各自的 t 恒为 0 / 1，不再有"一颗球长成面板"的中间态
+        val t = if (panelOnly) 1f else 0f
+
+        val target = panelRect()
+        // 面板和球不是同心的：球贴边时面板被往里挤，两个中心差几十 dp（实测 200dp 面板差 ~76dp）。
+        // 尺寸和位移必须用**同一个**缓动值，否则四条边不单调，看着就像一颗球在屏幕上滑。
+        // 这里用 p = t²：收起时先快速缩（那时体量还大，看不出位移），后段已经缩到球大小、
+        // 就贴在球的位置收进去，不再是"小球从屏幕中间飞回边上"。
+        val p = t * t
+        // 果冻感：收缩中段给一个 ±4% 的轻抖（两端归零），收尾必须严格回到 1.0，
+        // 否则球停在边上时会被窗口/屏幕边缘切掉一条边
+        val wobble = (t * (1f - t) * 4f).coerceIn(0f, 1f)
+        val jelly = 1f + 0.04f * sin((t * 3.6f * PI).toFloat()) * wobble
+        val size = lerp(ball, panel, p) * jelly
+        val cx = lerp(ballCenter.x, target.centerX(), p)
+        val cy = lerp(ballCenter.y, target.centerY(), p)
+        // 收起态永远是正圆；展开时才变成面板的圆角矩形
+        // pad：绘制内缩一点，保证描边/衬边完整落在窗口里（窗口尺寸就是球直径，画到边就被裁成直边）
+        val pad = 1.4f * density
+        val corner = lerp(ball / 2f - pad, dp(18).coerceAtMost(panel / 2f), p)
+
+        val body = RectF(
+            cx - size / 2f + pad, cy - size / 2f + pad,
+            cx + size / 2f - pad, cy + size / 2f - pad
+        )
+
+        // 外圈衬边：让深色球在深色壁纸上也有轮廓（半径已被 pad 收进去，不会再被窗口切掉）
+        fillPaint.color = 0x38000000
+        val halo = 1.2f * density
+        canvas.drawRoundRect(
+            RectF(body.left - halo, body.top - halo, body.right + halo, body.bottom + halo),
+            corner + halo, corner + halo, fillPaint
+        )
+
+        // 球底色：默认跟随图标样式自带的配色，用户设了「球底色」就以它为准
+        val ballBase = if (cfg.ballColor != 0) cfg.ballColor else cfg.glyph.baseColor
+        fillPaint.color = lerpColor(ballBase, cfg.panelColor, t)
+        // 收起态闲置时半透明；但贴边半隐时半透明会让白色背景上的半圆变成一团灰，
+        // 所以按 halfFrac 把透明度补回不透明，半隐时看到的是实心深色半圆
+        val baseAlpha = if (t <= 0.001f) idleAlpha.toInt() else 255
+        // 闲置半透明要连图标、描边一起淡，否则球身淡了、同心圆还是全亮，看着根本不"半透明"
+        val idleFade = (idleAlpha / 255f).coerceIn(0f, 1f)
+        // 半透明和贴边半隐是两件事，同时生效：半隐时球身也保持半透明，
+        // 不要为了"半圆好看"把它强行补成不透明，否则用户会觉得"半透明根本没生效"
+        fillPaint.alpha = baseAlpha
+        canvas.drawRoundRect(body, corner, corner, fillPaint)
+
+        // 收起态再补一圈浅色描边
+        if (t < 0.6f) {
+            strokePaint.style = Paint.Style.STROKE
+            strokePaint.strokeWidth = 1.2f * density
+            strokePaint.color = withAlpha(cfg.iconColor, ((1f - t / 0.6f) * 130 * idleFade).toInt())
+            canvas.drawRoundRect(body, corner, corner, strokePaint)
+        }
+
+        // 收起态的球面图标，随展开淡出；半隐时也一起淡掉，只留一个干净的半圆贴边
+        // 半隐时图标只留一点点（0.45），既不会在边上出现"半个靶心"的切口感，也不至于
+        // 变成一颗完全空白的小圆片，让人认不出这是什么
+        val glyphFade = (1f - halfFrac * 0.55f).coerceIn(0f, 1f)
+        // 图标只在「球已经完全收好、静止在边上」之后才画：
+        //   · 面板一弹出来图标立刻消失（原版就是这样，面板上没有小球图标）
+        //   · 整个收起动画期间一律不画（连最后一段也不画），否则图标会先出现在窗口左上角
+        //     再"移"到球心 —— 那是因为换窗那一帧绘制原点还是旧窗口的
+        //   · 换窗结束、窗口 alpha 从 0 淡到 1 的时候，球和图标是一起亮起来的
+        val settledBall = phase is Phase.Collapsed || phase is Phase.Dragging || phase is Phase.Snapping
+        if (settledBall && glyphFade > 0.01f) {
+            val alpha = (255 * glyphFade * idleFade).toInt().coerceIn(0, 255)
+            val custom = if (cfg.glyph == BallGlyph.CUSTOM) CustomGlyph.load(cfg.customGlyphPath) else null
+            BallGlyphPainter.draw(canvas, cfg.glyph, cx, cy, size / 2f - pad, alpha, cfg.iconColor, custom)
+        }
+
+        if (t > 0.12f) drawCells(canvas, cfg, RectF(body), t)
+        canvas.restore()
+    }
+
+    private fun drawCells(canvas: Canvas, cfg: Config, body: RectF, t: Float) {
+        val panel = phase.panelKind ?: lastPanel
+        val alpha = ((t - 0.12f) / 0.88f).coerceIn(0f, 1f) * (0.28f + 0.72f * swapPulse)
+        val pad = cellEdge(body.width())
+        val cell = (body.width() - pad * 2f) / 3f
+        val iconSize = cell * 0.44f
+        textPaint.textSize = resources.displayMetrics.scaledDensity * 9f
+
+        for (i in 0 until 9) {
+            val col = i % 3
+            val row = i / 3
+            val left = body.left + pad + col * cell
+            val top = body.top + pad + row * cell
+            val cxc = left + cell / 2f
+            val cyc = top + cell / 2f
+
+            if (pressedCell == i) {
+                highlightPaint.color = cfg.accentColor
+                highlightPaint.alpha = (46 * alpha).toInt()
+                val hr = cell * 0.5f
+                canvas.drawRoundRect(
+                    RectF(cxc - hr, cyc - hr, cxc + hr, cyc + hr),
+                    hr * 0.45f, hr * 0.45f, highlightPaint
+                )
+            }
+
+            val action = cfg.actionAt(panel, i)
+            val isEmpty = when (panel) {
+                PanelKind.ACTIONS -> action == ActionId.NONE && i != 4
+                PanelKind.FAVORITES -> i != 4 && cfg.favoritePackageAt(i) == null
+            }
+
+            when {
+                isEmpty -> {
+                    fillPaint.color = cfg.iconColor
+                    fillPaint.alpha = (40 * alpha).toInt()
+                    canvas.drawCircle(cxc, cyc, cell * 0.055f, fillPaint)
+                }
+
+                panel == PanelKind.FAVORITES && i != 4 -> {
+                    val bmp = host.favoriteIcon(i)
+                    if (bmp != null) {
+                        val s = cell * 0.52f
+                        val dst = RectF(cxc - s / 2f, cyc - s / 2f - cell * 0.06f, cxc + s / 2f, cyc + s / 2f - cell * 0.06f)
+                        fillPaint.alpha = (255 * alpha).toInt()
+                        canvas.drawBitmap(bmp, null, dst, fillPaint)
+                    }
+                }
+
+                i == 4 && action == ActionId.NONE -> {
+                    // 中心格 = 收起
+                    iconPaint.style = Paint.Style.STROKE
+                    iconPaint.strokeWidth = cell * 0.07f
+                    iconPaint.strokeCap = Paint.Cap.ROUND
+                    iconPaint.color = cfg.iconColor
+                    iconPaint.alpha = (255 * alpha).toInt()
+                    val r = cell * 0.13f
+                    canvas.drawLine(cxc - r, cyc - r, cxc + r, cyc + r, iconPaint)
+                    canvas.drawLine(cxc + r, cyc - r, cxc - r, cyc + r, iconPaint)
+                }
+
+                else -> {
+                    iconPaint.alpha = (255 * alpha).toInt()
+                    Glyphs.draw(
+                        canvas, iconPaint, action,
+                        cxc - iconSize / 2f, cyc - iconSize / 2f - cell * 0.03f,
+                        iconSize, withAlpha(cfg.iconColor, (255 * alpha).toInt())
+                    )
+                }
+            }
+
+            // 文字标签
+            if (alpha > 0.75f) {
+                val label = when {
+                    panel == PanelKind.FAVORITES && i != 4 -> host.favoriteLabel(i)
+                    i == 4 && action == ActionId.NONE -> "收起"
+                    else -> action.short
+                }
+                if (!label.isNullOrEmpty()) {
+                    textPaint.color = withAlpha(cfg.iconColor, (200 * ((alpha - 0.75f) / 0.25f)).toInt())
+                    // 按格子宽度省略，而不是硬截前 4 个字
+                    val shown = TextUtils.ellipsize(label, textPaint, cell * 0.92f, TextUtils.TruncateAt.END).toString()
+                    canvas.drawText(shown, cxc, top + cell * 0.90f, textPaint)
+                }
+            }
+        }
+    }
+
+    private fun withAlpha(color: Int, alpha: Int): Int =
+        Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+
+    // ---- 状态机 ----
+
+    private fun setPhase(next: Phase) {
+        if (phase == next) return
+        val previous = phase
+        // 先落 phase 再起计时器：restartIdleTimer 里要靠 phase 判断"现在是收起态"，
+        // 顺序反了它就一直看到旧 phase（Closing/Open），闲置半隐永远不被 arm
+        phase = next
+        if (next is Phase.Collapsed) restartIdleTimer()
+        if (previous is Phase.Open || next is Phase.Open) pressedCell = -1
+        host.onPhaseChanged(next)
+        invalidate()
+    }
+
+    private fun animateTo(target: Float, during: Phase, onEnd: () -> Unit) {
+        animator?.cancel()
+        val duration = (host.config().animMs * abs(target - progress)).toLong()
+        setPhase(during)
+        if (duration <= 0) {
+            progress = target
+            invalidate()
+            onEnd()
+            return
+        }
+        val anim = ValueAnimator.ofFloat(progress, target)
+        anim.duration = duration
+        anim.interpolator = PathInterpolator(0.22f, 0.72f, 0.2f, 1f)
+        anim.addUpdateListener {
+            progress = it.animatedValue as Float
+            invalidate()
+        }
+        anim.addListener(object : AnimatorListenerAdapter() {
+            private var cancelled = false
+            override fun onAnimationCancel(animation: Animator) {
+                cancelled = true
+            }
+
+            override fun onAnimationEnd(animation: Animator) {
+                if (!cancelled) onEnd()
+            }
+        })
+        animator = anim
+        anim.start()
+    }
+
+    // ---- 手势 ----
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_OUTSIDE -> {
+                // 拖动中手指跑出小窗口时系统只会补 OUTSIDE，不会补 UP；
+                // 不收尾的话球就停在半路、永远不吸附
+                if (ignoreGesture) {
+                    ignoreGesture = false
+                    return true
+                }
+                if (dragging) return true
+                if (phase.isOpenish) host.onDismiss()
+                return true
+            }
+
+            MotionEvent.ACTION_DOWN -> {
+                ignoreGesture = false
+                downRawX = event.rawX
+                downRawY = event.rawY
+                ballStartX = ballCenter.x
+                ballStartY = ballCenter.y
+                // 贴边半隐的球只露一半，窗口却还是整颗那么宽：落在球外的按下直接忽略，
+                // 免得"看不见的那半颗"也吃触摸（返回 false 拦不住后续 MOVE，只能整条手势吞掉）
+                if (phase is Phase.Collapsed) {
+                    val r = dp(host.config().ballSizeDp) / 2f
+                    val cx = ballCenter.x + drawOffsetX
+                    if (hypot(event.rawX - cx, event.rawY - ballCenter.y) > r) {
+                        ignoreGesture = true
+                        return true
+                    }
+                }
+                idleAlpha = 255f
+                idleAt = Long.MAX_VALUE
+                host.onBallTouchDown()
+                if (phase.isOpenish) {
+                    pressedCell = cellAt(event.rawX, event.rawY)
+                    invalidate()
+                    return true
+                }
+                // 拖动过程中被系统重新下发一次 DOWN（窗口跟着手指挪，手势偶尔会被打断）：
+                // 只把基准点对齐到当前位置，继续这次拖动，绝不能当成"新的一次点击"
+                if (!dragging) {
+                    longPressFired = false
+                    handler.postDelayed(longPressRunnable, ViewConfiguration.getLongPressTimeout().toLong())
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (ignoreGesture) return true
+                if (phase.isOpenish) return true
+                val dx = event.rawX - downRawX
+                val dy = event.rawY - downRawY
+                if (!dragging) {
+                    val moved = hypot(dx, dy)
+                    // 手指一动就不该再算长按；原来只在超过 slop 后才取消，
+                    // 慢拖的前半秒会先把长按触发掉（长按设成打开菜单时就是"拖到一半面板自己弹出来"）
+                    if (moved > slop * 0.5f) handler.removeCallbacks(longPressRunnable)
+                    if (moved > slop) {
+                        dragging = true
+                        setPhase(Phase.Dragging)
+                    }
+                }
+                if (dragging) {
+                    host.onBallDrag(ballStartX + dx, ballStartY + dy)
+                    handler.removeCallbacks(dragWatchdog)
+                    handler.postDelayed(dragWatchdog, 700L)
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_UP -> {
+                handler.removeCallbacks(longPressRunnable)
+                if (ignoreGesture) {
+                    ignoreGesture = false
+                    return true
+                }
+                if (dragging) {
+                    endDrag()
+                    return true
+                }
+                if (phase.isOpenish) {
+                    val index = pressedCell
+                    pressedCell = -1
+                    invalidate()
+                    if (index >= 0) host.onCellTap(phase.panelKind ?: lastPanel, index) else host.onEmptyTap()
+                    return true
+                }
+                // 刚拖完的那一下不点开面板
+                if (SystemClock.uptimeMillis() - dragEndedAt < 260L) {
+                    restartIdleTimer()
+                    return true
+                }
+                // 半隐时按下会先弹回整颗，但这一下照样算一次正常点击（不用点两下）
+                if (!longPressFired) handleTap()
+                restartIdleTimer()
+                return true
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                handler.removeCallbacks(longPressRunnable)
+                handler.removeCallbacks(dragWatchdog)
+                if (ignoreGesture) {
+                    ignoreGesture = false
+                    return true
+                }
+                pressedCell = -1
+                if (dragging) {
+                    endDrag()
+                } else {
+                    restartIdleTimer()
+                }
+                invalidate()
+                return true
+            }
+        }
+        return true
+    }
+
+    /**
+     * 拖动收尾。除了吸附，还必须把 phase 从 Dragging 归一回收起态 ——
+     * 以前没人做这一步，拖完一次球就永远停在 Dragging：闲置变透明 / 贴边半隐 / 展开
+     * 都以 "phase 是 Collapsed" 为前提，于是"隐藏延迟怎么调都不生效"。
+     */
+    private fun endDrag() {
+        handler.removeCallbacks(dragWatchdog)
+        dragging = false
+        dragEndedAt = SystemClock.uptimeMillis()
+        if (phase.isOpenish) host.onDragAbortPanel()
+        setPhase(Phase.Collapsed)
+        host.onBallDragEnd()
+        restartIdleTimer()
+    }
+
+    private fun handleTap() {
+        val cfg = host.config()
+        if (cfg.doubleTap == ActionId.NONE) {
+            host.onBallTap()
+            return
+        }
+        val existing = pendingTap
+        if (existing == null) {
+            val runnable = Runnable {
+                pendingTap = null
+                host.onBallTap()
+            }
+            pendingTap = runnable
+            postDelayed(runnable, ViewConfiguration.getDoubleTapTimeout().toLong())
+        } else {
+            removeCallbacks(existing)
+            pendingTap = null
+            host.onBallDoubleTap()
+        }
+    }
+
+    /** 每次交互结束后重新计时，延迟取配置值；graceMs 用于刚被叫醒后的宽限期 */
+    fun restartIdleTimer(graceMs: Long = 0L) {
+        if (panelOnly) return
+        if (phase !is Phase.Collapsed) {
+            idleAt = Long.MAX_VALUE
+            return
+        }
+        val delay = maxOf(host.config().halfHideDelayMs.toLong(), graceMs)
+        idleAt = SystemClock.uptimeMillis() + delay
+    }
+
+    /** 交互（含被叫醒、拖回整颗）时清掉闲置观感，重新计时 */
+    fun wakeFromIdle(graceMs: Long = 0L) {
+        if (idleAlpha < 255f) {
+            idleAlpha = 255f
+            invalidate()
+        }
+        restartIdleTimer(graceMs)
+    }
+
+    /**
+     * 球贴着屏幕边（尤其是半隐时，露出的那半边完全落在系统的"边缘返回"手势区里）时，
+     * 从球上按下再横向拖，会被系统的 edge-swipe 手势监控直接抢走 —— 实测 InputDispatcher
+     * 会打出 "Channel [Gesture Monitor] edge-swipe is stealing touch"，我们收到 ACTION_CANCEL。
+     * 这里把球的矩形登记成"系统手势排除区"（每个应用上限 200dp，一颗球远小于），
+     * 保证在球上按下时不会被系统的边缘手势截胡。
+     */
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (panelOnly) return
+        if (w > 0 && h > 0) {
+            systemGestureExclusionRects = listOf(android.graphics.Rect(0, 0, w, h))
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (panelOnly) return
+        restartIdleTimer()
+        handler.postDelayed(ticker, 500)
+    }
+
+    override fun onDetachedFromWindow() {
+        handler.removeCallbacks(ticker)
+        handler.removeCallbacksAndMessages(null)
+        animator?.cancel()
+        super.onDetachedFromWindow()
+    }
+}

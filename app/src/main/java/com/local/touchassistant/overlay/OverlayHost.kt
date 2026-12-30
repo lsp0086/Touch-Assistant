@@ -1,0 +1,926 @@
+package com.local.touchassistant.overlay
+
+import android.accessibilityservice.AccessibilityService
+import android.animation.ValueAnimator
+import android.view.animation.PathInterpolator
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.PixelFormat
+import android.graphics.PointF
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import com.local.touchassistant.action.ActionId
+import com.local.touchassistant.action.Actions
+import com.local.touchassistant.action.ScreenShotter
+import com.local.touchassistant.core.Config
+import com.local.touchassistant.core.ConfigStore
+import com.local.touchassistant.core.PanelKind
+import kotlin.math.abs
+
+/**
+ * 窗口宿主。只有一个 overlay 窗口：
+ *  - 收起态：窗口 = 球的包围盒，触摸只落在球上，其它区域完全穿透；
+ *  - 展开态：窗口 = 九宫格面板的包围盒，触摸只遮住面板，配合 FLAG_WATCH_OUTSIDE_TOUCH
+ *    拿到 ACTION_OUTSIDE 实现「点外面收起」，不再像原版那样整屏吃掉触摸。
+ *  - 隐藏态：窗口整个摘掉，只在屏幕左右两侧留一根极窄的感应条用于「滑进来唤出」。
+ */
+class OverlayHost(private val service: AccessibilityService) : FloatingView.Host {
+
+    private val wm: WindowManager = service.getSystemService(WindowManager::class.java)
+    private val store = ConfigStore.get(service)
+    private val ballCenter = PointF()
+    private var info = ScreenGeometry.current(service)
+
+    private var view: FloatingView? = null
+    private var params: WindowManager.LayoutParams? = null
+
+    /**
+     * 面板是**独立第二个窗口**（尺寸恒等于面板大小）。
+     * 球窗口永远只有一颗球那么大、永远不换尺寸 —— 于是不存在"窗口由大变小"，
+     * 也就没有黑帧、没有重新 add 的那一帧闪烁；球在原地不动，展开时只是隐身，
+     * 收起时立刻显形。
+     */
+    private var panelView: FloatingView? = null
+    private var panelParams: WindowManager.LayoutParams? = null
+
+    /** 实测出来的「params 坐标 - 实际屏幕坐标」偏差，只在首次布局时测一次 */
+    private var originDeltaX = 0f
+    private var originDeltaY = 0f
+    /** 定位校准已经跑过（每次 attach / refresh 只跑一轮） */
+    private var calibratedDone = false
+    /** 定位校准重试次数；超过阈值就不再纠缠，直接显形 */
+    private var revealTries = 0
+
+    /** 贴边半隐：0 = 整颗可见，1 = 只露一半（-1 左侧 / +1 右侧） */
+    private var halfFrac = 0f
+    private var edgeSide = -1
+    private var halfAnimator: ValueAnimator? = null
+
+    private val iconCache = HashMap<String, Bitmap?>()
+    private var snapAnimator: ValueAnimator? = null
+    private var attached = false
+
+    /** 窗口是否处于隐藏态（球被整个摘掉，只剩边缘感应条） */
+    private var hidden = false
+    /** 隐藏是不是自动隐藏（全屏/名单）触发的；自动隐藏不会被"显示出来"的自动判断误清 */
+    private var hiddenByAuto = false
+    private val edgeStrips = mutableListOf<View>()
+
+    /** 用户手动唤出时通知服务：别再被自动隐藏立刻收回去 */
+    var onManualSummon: (() -> Unit)? = null
+
+    private val density: Float get() = service.resources.displayMetrics.density
+    private fun dp(v: Int): Float = v * density
+
+    // ---------------- 生命周期 ----------------
+
+    fun attach() {
+        if (attached) return
+        info = ScreenGeometry.current(service)
+        val cfg = store.current
+        val ball = dp(cfg.ballSizeDp)
+        restorePosition(ball)
+
+        val lp = WindowManager.LayoutParams(
+            ball.toInt(), ball.toInt(),
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            baseFlags(cfg),
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+        params = lp
+
+        val v = FloatingView(service, this)
+        view = v
+        applyLayout()
+        // 先不显形：第一帧的窗口坐标在部分 ROM 上会被系统再挤／再挪一次，
+        // 直接画出来就会看到球"从屏幕中上区域飞过来"。定位核对通过后再淡入。
+        v.alpha = 0f
+        runCatching { wm.addView(v, lp) }.onFailure {
+            view = null
+            params = null
+            return
+        }
+        attached = true
+        hidden = false
+        revealTries = 0
+        calibratedDone = false
+        v.postDelayed({ calibrateOnce() }, 80)
+        // 兜底：任何情况下 900ms 后都要显形，不能因为校准失败把球弄丢
+        v.postDelayed({ revealBall() }, 900)
+    }
+
+    fun detach() {
+        removePanel()
+        setBallShown(true)
+        snapAnimator?.cancel()
+        halfAnimator?.cancel()
+        halfFrac = 0f
+        removeEdgeStrips()
+        cancelHiddenNotice()
+        hidden = false
+        hiddenByAuto = false
+        val v = view ?: return
+        view = null
+        attached = false
+        runCatching { wm.removeView(v) }
+        params = null
+    }
+
+    fun isAttached(): Boolean = attached
+
+    fun isHidden(): Boolean = hidden
+
+    /** 配置变化或旋转后调用 */
+    fun refresh() {
+        info = ScreenGeometry.current(service)
+        val cfg = store.current
+        val ball = dp(cfg.ballSizeDp)
+        // 设置页里改了「停靠边缘 / 垂直位置」时也要跟着走，不能只沿用内存里的旧位置
+        restorePosition(ball)
+        ballCenter.set(
+            ballCenter.x.coerceIn(info.usable.left + ball / 2f, info.usable.right - ball / 2f),
+            ballCenter.y.coerceIn(info.usable.top + ball / 2f, info.usable.bottom - ball / 2f)
+        )
+        resetHalfHide()
+        removePanel()
+        setBallShown(true)
+        view?.resetToCollapsed()
+        if (hidden) {
+            // 隐藏态下只重摆感应条
+            removeEdgeStrips()
+            if (cfg.summonByEdge) addEdgeStrips()
+            return
+        }
+        // 旋转 / 分辨率变化后原来那点坐标偏差不一定还成立，归零重量一次
+        originDeltaX = 0f
+        originDeltaY = 0f
+        calibratedDone = false
+        applyLayout()
+        view?.postDelayed({ calibrateOnce() }, 80)
+    }
+
+    // ---------------- 隐藏 / 唤出 ----------------
+
+    /** 手动或自动隐藏：把球整个摘掉，避免它出现在全屏游戏里被误触 */
+    fun hideBall(auto: Boolean) {
+        if (hidden) {
+            hiddenByAuto = hiddenByAuto || auto
+            return
+        }
+        val v = view ?: return
+        removePanel()
+        setBallShown(true)
+        hidden = true
+        hiddenByAuto = auto
+        view?.resetToCollapsed()
+        runCatching { wm.removeView(v) }
+        attached = false
+        if (store.current.summonByEdge) addEdgeStrips()
+        postHiddenNotice()
+    }
+
+    fun showBall(manual: Boolean = true) {
+        if (tempHidden) {
+            tempHidden = false
+            uiHandler.removeCallbacks(tempRestore)
+        }
+        if (!hidden) return
+        halfFrac = 0f
+        if (manual) onManualSummon?.invoke()
+        hidden = false
+        hiddenByAuto = false
+        removeEdgeStrips()
+        cancelHiddenNotice()
+        val v = view ?: return
+        val lp = params ?: return
+        v.visibility = View.VISIBLE
+        lp.flags = baseFlags(store.current)
+        val ok = runCatching { wm.addView(v, lp) }.isSuccess
+        attached = ok
+        if (ok) {
+            applyLayout()
+            revealTries = 0
+            v.postDelayed({ calibrateOnce() }, 80)
+        }
+    }
+
+    /**
+     * 截图/长截图时临时撤掉球：不弹"已隐藏"通知、不装边缘感应条，过一会儿自己回来。
+     * 用户手动操作（点通知/边缘唤出）会立刻取消这次临时隐藏。
+     */
+    private var tempHidden = false
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val tempRestore = Runnable {
+        if (tempHidden) {
+            tempHidden = false
+            showBall(manual = false)
+        }
+    }
+
+    fun hideTemporarily(durationMs: Long) {
+        val v = view ?: return
+        uiHandler.removeCallbacks(tempRestore)
+        if (hidden) {
+            // 已经被自动隐藏/手动隐藏了，等它自己恢复就行，不接管
+            return
+        }
+        // 面板开着也一并收起，避免长截图把面板拍进去。
+        // 注意判的是独立面板窗口，不要再判球的 phase —— 球窗口的 phase 永远是 Collapsed
+        if (panelView != null) collapse(false)
+        hidden = true
+        hiddenByAuto = false
+        tempHidden = true
+        runCatching { wm.removeView(v) }
+        attached = false
+        uiHandler.postDelayed(tempRestore, durationMs.coerceIn(1500L, 60_000L))
+    }
+
+    /** 服务侧的自动隐藏判断：全屏 / 名单里的应用 */
+    fun setAutoHidden(shouldHide: Boolean) {
+        if (shouldHide) {
+            if (!hidden) hideBall(auto = true)
+        } else if (hidden && hiddenByAuto) {
+            // 只回收自动隐藏，用户手动隐藏的不动
+            showBall()
+        }
+    }
+
+    // ---------------- 窗口布局 ----------------
+
+    private fun restorePosition(ball: Float) {
+        val cfg = store.current
+        val u = info.usable
+        val spanX = (u.width() - ball).coerceAtLeast(1f)
+        val spanY = (u.height() - ball).coerceAtLeast(1f)
+        ballCenter.set(
+            u.left + ball / 2f + cfg.ballX * spanX,
+            u.top + ball / 2f + cfg.ballY * spanY
+        )
+    }
+
+    /** 球窗口的尺寸恒等于一颗球，只跟着 ballCenter 走 */
+    private fun applyLayout() {
+        val v = view ?: return
+        val lp = params ?: return
+        val cfg = store.current
+        val ball = dp(cfg.ballSizeDp)
+        lp.width = ball.toInt()
+        lp.height = ball.toInt()
+        lp.x = (ballCenter.x - ball / 2f + originDeltaX).toInt()
+        lp.y = (ballCenter.y - ball / 2f + originDeltaY).toInt()
+        // 面板开着时球不接管触摸：否则那颗看不见的球会把面板边缘的点击吃掉
+        lp.flags = baseFlags(cfg) or
+            (if (panelView != null) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0)
+        if (attached) scheduleWindowUpdate()
+        v.updateGeometry(
+            info.bounds, info.usable, ballCenter,
+            ballCenter.x - ball / 2f, ballCenter.y - ball / 2f,
+            drawOffsetFor(false, ball), halfFrac
+        )
+    }
+
+    /** 面板矩形：以球心为中心、夹在安全区里（球本身不动，面板可以贴边） */
+    private fun panelRectFor(): RectF {
+        val size = dp(store.current.panelSizeDp)
+        val u = info.usable
+        val left = (ballCenter.x - size / 2f)
+            .coerceIn(u.left.toFloat(), (u.right - size).toFloat().coerceAtLeast(u.left.toFloat()))
+        val top = (ballCenter.y - size / 2f)
+            .coerceIn(u.top.toFloat(), (u.bottom - size).toFloat().coerceAtLeast(u.top.toFloat()))
+        return RectF(left, top, left + size, top + size)
+    }
+
+    /** 面板窗口入场：add 之后在自己的 surface 里轻淡入 + 从 0.94 放大，不动窗口尺寸 */
+    private fun addPanel(kind: PanelKind) {
+        val rect = panelRectFor()
+        val cfg = store.current
+        val lp = WindowManager.LayoutParams(
+            rect.width().toInt().coerceAtLeast(1),
+            rect.height().toInt().coerceAtLeast(1),
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            baseFlags(cfg),
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = rect.left.toInt()
+            y = rect.top.toInt()
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+        val pv = FloatingView(service, panelHost, panelOnly = true)
+        pv.showPanelStatic(kind)
+        pv.updateGeometry(
+            info.bounds, info.usable,
+            PointF(rect.centerX(), rect.centerY()),
+            rect.left, rect.top, 0f, 0f
+        )
+        pv.alpha = 0f
+        pv.scaleX = 0.94f
+        pv.scaleY = 0.94f
+        if (!runCatching { wm.addView(pv, lp) }.isSuccess) return
+        panelView = pv
+        panelParams = lp
+        pv.animate()
+            .alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(140)
+            .setInterpolator(PathInterpolator(0.2f, 0.8f, 0.2f, 1f))
+            .start()
+    }
+
+    private fun removePanel() {
+        val pv = panelView ?: return
+        panelView = null
+        panelParams = null
+        pv.animate().cancel()
+        runCatching { wm.removeView(pv) }
+    }
+
+    /** 球显形/隐身：只改可见性和可触摸标志，窗口不摘、不换尺寸，所以不会闪 */
+    private fun setBallShown(shown: Boolean) {
+        val v = view ?: return
+        v.visibility = if (shown) View.VISIBLE else View.INVISIBLE
+        applyLayout()
+    }
+
+    private var lastLpW = -1
+    private var lastLpH = -1
+    private var lastLpX = Int.MIN_VALUE
+    private var lastLpY = Int.MIN_VALUE
+    private var lastLpA = -1f
+    private var lastLpF = -1
+    private var updatePosted = false
+
+    /**
+     * 窗口挪位置/改尺寸必须推迟到这一帧末尾，**不能在 onTouchEvent 里同步调 updateViewLayout**。
+     * 同步改窗口会让系统在拖动刚起步时就把整条手势取消掉（实测 ACTION_DOWN 后约 30ms 收到
+     * ACTION_CANCEL），表现就是"球拖到一半突然不动了、也不再吸附"。
+     * 延后一帧没有这个问题，而且多帧里的多次变化会合并成一次提交。
+     */
+    private fun scheduleWindowUpdate() {
+        val v = view ?: return
+        val lp = params ?: return
+        if (updatePosted) return
+        updatePosted = true
+        v.post {
+            updatePosted = false
+            if (view !== v || !attached) return@post
+            val p = params ?: return@post
+            // flags 必须一起比对：面板收起后球窗口要去掉 FLAG_NOT_TOUCHABLE，
+            // 只比尺寸/坐标/alpha 的话这次更新会被当成"没变化"丢掉，球就再也点不动了
+            val same = lastLpW == p.width && lastLpH == p.height &&
+                lastLpX == p.x && lastLpY == p.y && lastLpA == p.alpha &&
+                lastLpF == p.flags
+            if (same) return@post
+            lastLpW = p.width; lastLpH = p.height
+            lastLpX = p.x; lastLpY = p.y; lastLpA = p.alpha; lastLpF = p.flags
+            android.util.Log.d("TA","update x=${p.x} y=${p.y} w=${p.width} f=${p.flags}")
+            runCatching { wm.updateViewLayout(v, p) }
+        }
+    }
+
+    private fun drawOffsetFor(wide: Boolean, ball: Float): Float =
+        if (wide) 0f else edgeSide * (ball / 2f) * halfFrac
+
+    /**
+     * 首帧定位校准：量一次 → 补差值 → 再量一次确认收敛。
+     *
+     * 三条硬约束（之前踩过坑）：
+     *  1. 只补"系统栏量级"的偏差（≤48dp）。真实设备上唯一的偏差来源就是状态栏/导航栏，
+     *     一次测出几百像素的差值几乎一定是量错时机（窗口还在摆位），信了它就会把窗口推到
+     *     屏幕外、球看着像"从屏幕中上区域飞过来"再落位。
+     *  2. 补完必须复核。复核不收敛就把 originDelta 归零，保持原始位置，绝不带着错误偏移跑下去。
+     *  3. 最多 3 轮，然后无条件显形。
+     */
+    private fun calibrateOnce(depth: Int = 0) {
+        val v = view ?: return
+        val lp = params ?: return
+        if (depth == 0 && calibratedDone) {
+            revealBall()
+            return
+        }
+        if (depth >= 3) {
+            revealBall()
+            return
+        }
+        if (v.width == 0 || v.height == 0) {
+            if (depth < 5) v.postDelayed({ calibrateOnce(depth) }, 120)
+            return
+        }
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        val dx = lp.x - loc[0]
+        val dy = lp.y - loc[1]
+        if (abs(dx) <= 1 && abs(dy) <= 1) {
+            revealBall()
+            return
+        }
+        val limit = 48 * density
+        if (abs(dx) > limit || abs(dy) > limit) {
+            // 差值不像系统栏，是量错了：不采纳，回到无偏移，结束
+            originDeltaX = 0f
+            originDeltaY = 0f
+            calibratedDone = true
+            applyLayout()
+            revealBall()
+            return
+        }
+        originDeltaX += dx
+        originDeltaY += dy
+        calibratedDone = true
+        applyLayout()
+        v.postDelayed({ calibrateOnce(depth + 1) }, 60)
+    }
+
+    private fun revealBall() {
+        val v = view ?: return
+        if (v.alpha >= 1f) return
+        v.animate().cancel()
+        v.animate().alpha(1f).setDuration(120).start()
+    }
+
+    // ---------------- 展开 / 收起 ----------------
+
+    fun expand(kind: PanelKind) {
+        val bv = view ?: return
+        // 拖动期间一律不展开：任何来源（长按、单击、广播唤出）都不许把面板顶出来
+        if (bv.phase is Phase.Dragging) return
+        if (panelView != null) {
+            panelView?.switchPanel(kind)
+            return
+        }
+        resetHalfHide()
+        // 球原地不动、直接隐身；面板另开一个窗口出现在球旁边。
+        // 注意顺序：先加面板再隐藏球没意义（面板已在球窗口之上），这里先隐藏球，
+        // 球那一帧的 flag 更新是 post 的，短暂重叠肉眼看不到。
+        setBallShown(false)
+        addPanel(kind)
+    }
+
+    fun collapse(animated: Boolean = true) {
+        if (panelView == null) return
+        // 收起就显示：面板窗口直接摘掉、球立刻显形，不做淡出、不留空档
+        removePanel()
+        setBallShown(true)
+        view?.wakeFromIdle()
+    }
+
+    /** 吸附到最近的屏幕边缘，并把位置写回配置 */
+    private fun snap() {
+        val cfg = store.current
+        val ball = dp(cfg.ballSizeDp)
+        val u = info.usable
+        val targetX = if (ballCenter.x < u.centerX()) {
+            u.left + ball / 2f
+        } else {
+            u.right - ball / 2f
+        }
+        val startX = ballCenter.x
+        val startY = ballCenter.y
+
+        if (abs(targetX - startX) < 1f) {
+            persistPosition(ball)
+            applyLayout()
+            return
+        }
+
+        snapAnimator?.cancel()
+        val anim = ValueAnimator.ofFloat(0f, 1f)
+        anim.duration = 140
+        anim.addUpdateListener {
+            val t = it.animatedValue as Float
+            ballCenter.set(lerp(startX, targetX, t), startY)
+            applyLayout()
+        }
+        anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+                persistPosition(ball)
+                applyLayout()
+            }
+        })
+        snapAnimator = anim
+        anim.start()
+    }
+
+    private fun persistPosition(ball: Float) {
+        val u = info.usable
+        val spanX = (u.width() - ball).coerceAtLeast(1f)
+        val spanY = (u.height() - ball).coerceAtLeast(1f)
+        val nx = ((ballCenter.x - u.left - ball / 2f) / spanX).coerceIn(0f, 1f)
+        val ny = ((ballCenter.y - u.top - ball / 2f) / spanY).coerceIn(0f, 1f)
+        store.update { it.copy(ballX = nx, ballY = ny) }
+    }
+
+    // ---------------- FloatingView.Host ----------------
+
+    override fun config(): Config = store.current
+
+    override fun onBallDrag(centerX: Float, centerY: Float) {
+        if (halfFrac != 0f) {
+            halfAnimator?.cancel()
+            halfFrac = 0f
+        }
+        val radius = dp(store.current.ballSizeDp) / 2f
+        val u = info.usable
+        ballCenter.set(
+            centerX.coerceIn(u.left + radius, u.right - radius),
+            centerY.coerceIn(u.top + radius, u.bottom - radius)
+        )
+        applyLayout()
+    }
+
+    override fun onBallDragEnd() = snap()
+
+    override fun onBallTouchDown() {
+        // 半隐时一碰就整颗弹回来；这一下仍然算正常点击，不用点两次。
+        // 这里必须"立刻"归位、不能再走 190ms 动画：动画和拖动会同时改窗口坐标，
+        // 拖动刚开始就被系统 CANCEL 掉（实测按下 30ms 后收到 ACTION_CANCEL），球就拖不动了。
+        if (halfFrac > 0f) {
+            halfAnimator?.cancel()
+            halfFrac = 0f
+            applyLayout()
+        }
+    }
+
+    /** 闲置到点：只对已经贴边的球生效，没贴边不动 */
+    override fun onIdleHalfHide() {
+        if (hidden || halfFrac >= 1f) return
+        // 面板开着时球是隐身的，别在底下偷偷缩进半颗
+        if (panelView != null) return
+        val v = view ?: return
+        if (v.phase !is Phase.Collapsed) return
+        if (!store.current.halfHideOnIdle) return
+        val ball = dp(store.current.ballSizeDp)
+        val u = info.usable
+        // 只要球在贴边范围内（不超过一颗球径），就按"离哪边近"决定往哪边藏。
+        // 早期用的是 0.3*ball 的硬门槛，一旦窗口被 ROM 往里挤了几十像素就永远不触发，
+        // 表现就是"有时候能缩进去一半，有时候怎么都不缩"。
+        val leftDist = ballCenter.x - u.left
+        val rightDist = u.right - ballCenter.x
+        val nearest = minOf(leftDist, rightDist)
+        if (nearest > ball) return
+        edgeSide = if (leftDist <= rightDist) -1 else 1
+        animateHalf(1f)
+    }
+
+    private fun animateHalf(target: Float) {
+        if (halfFrac == target) return
+        halfAnimator?.cancel()
+        val from = halfFrac
+        val anim = ValueAnimator.ofFloat(from, target)
+        anim.duration = 190
+        anim.interpolator = PathInterpolator(0.2f, 0.72f, 0.2f, 1f)
+        anim.addUpdateListener {
+            halfFrac = it.animatedValue as Float
+            applyLayout()
+        }
+        halfAnimator = anim
+        anim.start()
+    }
+
+    /**
+     * 设置页改了「停靠边缘 / 垂直位置」：只把窗口挪到新坐标，不做整轮 refresh。
+     * refresh 会重置 originDelta、强制收面板、再补一次校准，连续拖滑杆时会把吸附动画打断。
+     */
+    fun moveToConfigPosition() {
+        if (hidden) return
+        if (panelView != null) return
+        val v = view ?: return
+        if (v.phase !is Phase.Collapsed) return
+        if (snapAnimator?.isRunning == true) return
+        val ball = dp(store.current.ballSizeDp)
+        val u = info.usable
+        restorePosition(ball)
+        ballCenter.set(
+            ballCenter.x.coerceIn(u.left + ball / 2f, u.right - ball / 2f),
+            ballCenter.y.coerceIn(u.top + ball / 2f, u.bottom - ball / 2f)
+        )
+        halfFrac = 0f
+        applyLayout()
+    }
+
+    /** 改了「隐藏延迟 / 是否贴边藏一半」后，按新值重新计时（不用等下一次交互才生效） */
+    fun rescheduleIdle(enabled: Boolean) {
+        if (hidden) return
+        if (!enabled) {
+            resetHalfHide()
+            return
+        }
+        view?.restartIdleTimer()
+    }
+
+    private fun resetHalfHide() {
+        halfAnimator?.cancel()
+        if (halfFrac != 0f) {
+            halfFrac = 0f
+            applyLayout()
+        }
+        view?.wakeFromIdle()
+    }
+
+    override fun onBallTap() {
+        when (val action = store.current.singleTap) {
+            ActionId.NONE -> Unit
+            ActionId.OPEN_MENU -> expand(PanelKind.ACTIONS)
+            ActionId.FAVORITES_PANEL -> expand(PanelKind.FAVORITES)
+            else -> runAction(action)
+        }
+    }
+
+    override fun onBallDoubleTap() = runAction(store.current.doubleTap)
+
+    override fun onBallLongPress() = runAction(store.current.longPress)
+
+    override fun onCellTap(panel: PanelKind, index: Int) {
+        val cfg = store.current
+        if (panel == PanelKind.FAVORITES) {
+            if (index == 4) {
+                runAction(ActionId.BACK)
+                return
+            }
+            val pkg = cfg.favoritePackageAt(index) ?: return
+            collapse(true)
+            launchApp(pkg)
+            return
+        }
+        val action = cfg.actionAt(PanelKind.ACTIONS, index)
+        if (index == 4 && action == ActionId.NONE) {
+            collapse(true)
+            return
+        }
+        runAction(action)
+    }
+
+    override fun onEmptyTap() = collapse(true)
+
+    override fun onDismiss() = collapse(true)
+
+    override fun onDragAbortPanel() = collapse(false)
+
+    override fun onPhaseChanged(phase: Phase) {
+        // 球窗口尺寸恒定，阶段变化不需要重排窗口；面板在自己的窗口里，也不受影响
+    }
+
+    override fun favoriteIcon(index: Int): Bitmap? {
+        val pkg = store.current.favoritePackageAt(index) ?: return null
+        if (iconCache.containsKey(pkg)) return iconCache[pkg]
+        val bmp = loadIcon(pkg)
+        iconCache[pkg] = bmp
+        return bmp
+    }
+
+    override fun favoriteLabel(index: Int): String? {
+        val pkg = store.current.favoritePackageAt(index) ?: return null
+        return runCatching {
+            val pm = service.packageManager
+            pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+        }.getOrNull()
+    }
+
+    fun clearIconCache() = iconCache.clear()
+
+    fun invalidate() {
+        view?.invalidate()
+    }
+
+    /** 整个 overlay 窗口的透明度，用于截图前临时隐藏 */
+    private fun setWindowAlpha(alpha: Float) {
+        val v = view ?: return
+        val lp = params ?: return
+        if (lp.alpha == alpha) return
+        lp.alpha = alpha
+        if (attached) scheduleWindowUpdate()
+    }
+
+    /** 系统截图时是否把自己藏起来（FLAG_SECURE） */
+    private fun setSecure(on: Boolean) {
+        val v = view ?: return
+        val lp = params ?: return
+        lp.flags = if (on) baseFlags(store.current) or WindowManager.LayoutParams.FLAG_SECURE
+        else baseFlags(store.current)
+        if (attached) scheduleWindowUpdate()
+    }
+
+    // ---------------- 截图 ----------------
+
+    private fun captureScreen() {
+        val v = view ?: return
+        val cfg = store.current
+        collapse(false)
+        v.postDelayed({
+            // FLAG_SECURE 会让 takeScreenshot 变成"截不到/截出来是黑的"，先摘掉，
+            // 只用窗口 alpha 隐身；截完按配置恢复。
+            val restoreSecure = cfg.secureFromCapture
+            if (restoreSecure) setSecure(false)
+            setWindowAlpha(0f)
+            v.postDelayed({
+                ScreenShotter.capture(service, cfg.screenshotMode, cfg.screenshotFallbackToSystem) {
+                    v.post {
+                        setWindowAlpha(1f)
+                        if (restoreSecure) setSecure(true)
+                    }
+                }
+            }, 80)
+        }, 60)
+    }
+
+    // ---------------- 边缘感应条 ----------------
+
+    private fun addEdgeStrips() {
+        if (edgeStrips.isNotEmpty()) return
+        val u = info.usable
+        val stripW = dp(9).toInt()
+        val h = (dp(180)).toInt().coerceAtMost(u.height())
+        val top = (ballCenter.y - h / 2f).toInt()
+            .coerceIn(u.top, (u.bottom - h).coerceAtLeast(u.top))
+        for (inward in intArrayOf(1, -1)) {
+            val x = if (inward > 0) u.left else u.right - stripW
+            val v = EdgeStripView(inward)
+            val lp = WindowManager.LayoutParams(
+                stripW, h,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                this.x = x
+                this.y = top
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+            if (runCatching { wm.addView(v, lp) }.isSuccess) edgeStrips += v
+        }
+    }
+
+    private fun removeEdgeStrips() {
+        edgeStrips.forEach { runCatching { wm.removeView(it) } }
+        edgeStrips.clear()
+    }
+
+    /**
+     * 贴在屏幕边上的极窄感应条：只有"向内滑"会唤出悬浮球，其它手势原样交给系统。
+     * 高度只覆盖球原来的纵向范围，尽量不干扰边缘返回手势。
+     */
+    private inner class EdgeStripView(private val inward: Int) : View(service) {
+        private var downX = 0f
+        private var armed = false
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    armed = true
+                    return true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (!armed) return true
+                    val dx = event.rawX - downX
+                    if (dx * inward >= dp(26)) {
+                        armed = false
+                        showBall()
+                    }
+                    return true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    armed = false
+                    return true
+                }
+            }
+            return true
+        }
+    }
+
+    // ---------------- 隐藏时的通知入口 ----------------
+
+    private fun postHiddenNotice() {
+        if (!notificationsAllowed()) return
+        runCatching {
+            val nm = service.getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL, "悬浮球", NotificationManager.IMPORTANCE_LOW)
+            )
+            val pi = PendingIntent.getBroadcast(
+                service, 0,
+                Intent(ACTION_SUMMON).setPackage(service.packageName),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val n = Notification.Builder(service, CHANNEL)
+                .setSmallIcon(com.local.touchassistant.R.drawable.ic_notification)
+                .setContentTitle("悬浮球已隐藏")
+                .setContentText("点这里把它唤回来")
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .build()
+            nm.notify(NOTICE_ID, n)
+        }
+    }
+
+    private fun cancelHiddenNotice() {
+        if (!notificationsAllowed()) return
+        runCatching { service.getSystemService(NotificationManager::class.java).cancel(NOTICE_ID) }
+    }
+
+    private fun notificationsAllowed(): Boolean = runCatching {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            service.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else {
+            androidx.core.app.NotificationManagerCompat.from(service).areNotificationsEnabled()
+        }
+    }.getOrDefault(false)
+
+    /** 面板窗口用的 Host：只关心格子/空白/收起，球相关的回调一律空实现 */
+    private val panelHost = object : FloatingView.Host {
+        override fun config(): Config = store.current
+        override fun onBallDrag(centerX: Float, centerY: Float) = Unit
+        override fun onBallDragEnd() = Unit
+        override fun onBallTouchDown() = Unit
+        override fun onIdleHalfHide() = Unit
+        override fun onBallTap() = Unit
+        override fun onBallDoubleTap() = Unit
+        override fun onBallLongPress() = Unit
+        override fun onCellTap(panel: PanelKind, index: Int) =
+            this@OverlayHost.onCellTap(panel, index)
+        override fun onEmptyTap() = this@OverlayHost.onEmptyTap()
+        override fun onDismiss() = this@OverlayHost.onDismiss()
+        override fun onDragAbortPanel() = Unit
+        override fun onPhaseChanged(phase: Phase) = Unit
+        override fun favoriteIcon(index: Int): Bitmap? = this@OverlayHost.favoriteIcon(index)
+        override fun favoriteLabel(index: Int): String? = this@OverlayHost.favoriteLabel(index)
+    }
+
+    // ---------------- 内部工具 ----------------
+
+    private fun runAction(id: ActionId) {
+        when (id) {
+            ActionId.NONE -> Unit
+            ActionId.OPEN_MENU -> expand(PanelKind.ACTIONS)
+            ActionId.FAVORITES_PANEL -> expand(PanelKind.FAVORITES)
+            ActionId.SCREENSHOT -> captureScreen()
+            else -> {
+                if (store.current.collapseBeforeAction) collapse(true)
+                Actions.run(service, store.current, id)
+            }
+        }
+    }
+
+    private fun launchApp(pkg: String) {
+        val intent = service.packageManager.getLaunchIntentForPackage(pkg)
+        if (intent == null) {
+            Actions.toast(service, "应用已卸载")
+            return
+        }
+        intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { service.startActivity(intent) }
+            .onFailure { Actions.toast(service, "无法启动该应用") }
+    }
+
+    private fun loadIcon(pkg: String): Bitmap? = runCatching {
+        val d: Drawable = service.packageManager.getApplicationIcon(pkg)
+        val size = (48 * density).toInt().coerceAtLeast(48)
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        d.setBounds(0, 0, size, size)
+        d.draw(canvas)
+        bmp
+    }.getOrNull()
+
+    private fun baseFlags(cfg: Config): Int {
+        var f = FLAGS
+        if (cfg.secureFromCapture) f = f or WindowManager.LayoutParams.FLAG_SECURE
+        return f
+    }
+
+    companion object {
+        const val ACTION_SUMMON = "com.local.touchassistant.SUMMON"
+        private const val CHANNEL = "hidden_ball"
+        private const val NOTICE_ID = 41
+
+        private const val FLAGS = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+    }
+}
