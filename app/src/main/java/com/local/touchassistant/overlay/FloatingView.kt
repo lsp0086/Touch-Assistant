@@ -98,6 +98,11 @@ class FloatingView(
     private var swapPulse = 1f
     /** 面板窗专用：9 个格子依次亮起的进度，0=全暗、1=全部就位 */
     private var cellAppear = 1f
+    /**
+     * 面板整体"合拢进度"：1 = 正常展开（第一帧就是这个值，所以面板一出现就是 100%），
+     * 收起时由宿主把它从 1 跑到 0 —— 缩放在自己的 canvas 里做，窗口属性全程不动。
+     */
+    private var panelMorph = 1f
     private var appearAnimator: ValueAnimator? = null
     /**
      * 入场保护截止时间：面板刚弹出来这一小会儿不认格子点击。
@@ -188,6 +193,15 @@ class FloatingView(
         lastPanel = kind
         phase = Phase.Open(kind)
         progress = 1f
+        panelMorph = 1f
+        invalidate()
+    }
+
+    /** 收起动画用的：1 = 完整面板，0 = 已合拢（画在 canvas 里，不动窗口属性） */
+    fun setPanelMorph(m: Float) {
+        val v = m.coerceIn(0f, 1f)
+        if (v == panelMorph) return
+        panelMorph = v
         invalidate()
     }
 
@@ -331,6 +345,17 @@ class FloatingView(
     override fun onDraw(canvas: Canvas) {
         canvas.save()
         canvas.translate(-originX + drawOffsetX, -originY)
+        // 面板收起：在自己 canvas 里朝球心缩小 + 淡出（窗口级 alpha/scale 全程是 1）。
+        // 放在最外层：整块面板（含底色、格子、图标）一起缩、一起淡，绝不出现"半透明小面板"
+        // 这种要靠窗口属性才成立的中间态。
+        val morph = if (panelOnly) panelMorph.coerceIn(0f, 1f) else 1f
+        val morphing = morph < 0.999f
+        if (morphing) {
+            val layer = (morph * 255f).toInt().coerceIn(0, 255)
+            canvas.saveLayerAlpha(null, layer)
+            val s = PANEL_CLOSE_MIN + (1f - PANEL_CLOSE_MIN) * morph
+            canvas.scale(s, s, ballCenter.x, ballCenter.y)
+        }
         val cfg = host.config()
         val ball = ballSize()
         val panel = panelSize()
@@ -406,6 +431,7 @@ class FloatingView(
         }
 
         if (t > 0.12f) drawCells(canvas, cfg, RectF(body), t)
+        if (morphing) canvas.restore()
         canvas.restore()
     }
 
@@ -420,8 +446,9 @@ class FloatingView(
         for (i in 0 until 9) {
             val col = i % 3
             val row = i / 3
-            // 入场扩散：离中心格越远的格子越晚亮（角 0.42 的延迟，边 0.30，中心 0），
-            // 每个格子自己再叠一个 0.86→1 的小缩放，看起来是"从中间散开"而不是整体闪现
+            // 入场：离中心格越远的格子越晚亮（角 0.42 的延迟，边 0.30，中心 0）。
+            // **只淡入、不缩放** —— 每格先缩 0.86 再放大，读起来像"面板缩了一下又放大"，
+            // 用户已经点名否掉了；面板本身出现就是 100%，不要在这上面叠二段缩放。
             val dist = if (panelOnly) hypot(col - 1f, row - 1f) / 1.4142f else 0f
             val delay = 0.42f * dist
             val local = if (delay <= 0f) cellAppear
@@ -434,13 +461,6 @@ class FloatingView(
             val cxc = left + cell / 2f
             val cyc = top + cell / 2f
 
-            canvas.save()
-            if (local < 0.999f) {
-                val s = 0.86f + 0.14f * local
-                canvas.translate(cxc, cyc)
-                canvas.scale(s, s)
-                canvas.translate(-cxc, -cyc)
-            }
 
             if (pressedCell == i) {
                 highlightPaint.color = cfg.accentColor
@@ -511,8 +531,6 @@ class FloatingView(
                     canvas.drawText(shown, cxc, top + cell * 0.90f, textPaint)
                 }
             }
-
-            canvas.restore()
         }
     }
 
@@ -781,5 +799,11 @@ class FloatingView(
     private companion object {
         /** 面板弹出后的入场保护窗口：这段时间内的点击不算格子/空白 */
         const val INPUT_GUARD_MS = 180L
+
+        /**
+         * 收起时面板缩到多小（朝球心缩）：0.42 ≈ 一半偏小，配上淡出正好"收进球里"。
+         * 缩放和淡出都画在自己的 canvas 里，窗口级 alpha/scale 恒为 1。
+         */
+        const val PANEL_CLOSE_MIN = 0.42f
     }
 }

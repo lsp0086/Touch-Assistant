@@ -61,8 +61,6 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
     private var closingPanel: FloatingView? = null
     /** 遮罩铺上的时刻：之后一小段时间内的按下不算"点空白" */
     private var scrimArmedAt = 0L
-    /** 面板弹出/收起的统一进度：0 = 合拢在球心，1 = 完全展开 */
-    private var panelProgress = 0f
     private var panelAnim: ValueAnimator? = null
 
     /**
@@ -330,15 +328,17 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
     }
 
     /**
-     * 面板窗口入场（参考 FV 悬浮球 / Floating-Touch 这类开源面板的弹法）：
+     * 面板窗口入场：**窗口本身不做任何 alpha/scale 动画，第一帧就是最终样子**
+     * （100% 大小、不透明、用户自己的配色）。
      *
-     *  1. 先铺整屏透明遮罩，再 add 面板窗 —— 顺序决定层级，遮罩在下、面板在上；
-     *  2. 面板的**缩放原点放在球心**（`pivotX/pivotY` 是窗口内坐标，要减掉 rect.left/top），
-     *     于是面板是"从球的位置长出来"，而不是在屏幕中间凭空放大；
-     *  3. 窗口尺寸全程不变，alpha + scale 都由**同一条进度** `panelProgress` 推出来
-     *     （0 = 合拢在球心，1 = 完全展开），开和关是同一个量在正/反方向跑 —— 中途反向
-     *     直接从当前位置接着走，不会跳回某个端点；
-     *  4. 面板里的 9 个格子按"离中心格多远"依次亮起（`animateCellsIn`），做出从球里散开的层次。
+     * 这条是被"面板会闪一下 / 缩到一半又放大 / 中间那帧是默认白底黑图标"逼出来的结论：
+     * 只要在**窗口级**动 alpha 或 scale，就必然出现"半透明、半尺寸的面板 + 底下的浅色界面
+     * 透出来"的中间帧（底层是设置页那种白底黑图标，于是看着像"默认样式闪了一下"），
+     * 而且窗口属性的生效时机不完全由我们控制（首帧、换 layer 那几帧都可能先按 1 画）。
+     *
+     * 所以现在所有动画都画在 canvas 里（`FloatingView`）：
+     *  - 入场：面板整体瞬间到位，只有 9 个格子的图标按"离中心格多远"依次淡入；
+     *  - 收起：整块面板在 canvas 里朝球心缩小 + 淡出（`setPanelMorph`），播完才摘窗口。
      */
     private fun addPanel(kind: PanelKind) {
         // 上一次收起的动画可能还没播完，先掐掉，避免新旧两块面板叠在一起
@@ -370,12 +370,12 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
             PointF(rect.centerX(), rect.centerY()),
             rect.left, rect.top, 0f, 0f
         )
-        // 缩放原点 = 球心在面板窗口里的位置。球贴边时面板会被往里挤，两者中心不重合，
-        // 原点必须跟着球走，弹出来才像"球绽开"而不是"面板自己放大"。
-        pv.pivotX = ballCenter.x - rect.left
-        pv.pivotY = ballCenter.y - rect.top
-        // add 之前就把第一帧定在"合拢"状态，避免窗口首帧以满尺寸闪一下
-        applyPanelProgress(pv, 0f)
+        // 窗口级 alpha/scale 恒为 1（不是 1 就意味着会出现"半透明小面板"的中间帧），
+        // 缩放/淡出全部走 canvas 的 panelMorph。
+        pv.setPanelMorph(1f)
+        pv.alpha = 1f
+        pv.scaleX = 1f
+        pv.scaleY = 1f
 
         if (!runCatching { wm.addView(pv, lp) }.isSuccess) {
             removeScrim()
@@ -383,11 +383,7 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         }
         panelView = pv
         panelParams = lp
-
-        val dur = openDurationMs()
-        startPanelAnim(pv, 0f, 1f, dur, OPEN_INTERPOLATOR, null)
-        // 格子稍晚一点开始扩散，别让"整体弹出"和"格子亮起"糊成一团
-        pv.animateCellsIn(if (dur <= 0L) 0 else dur + 60)
+        pv.animateCellsIn(cellsInDurationMs())
     }
 
     /** 硬收（不停留、不播动画）：detach / refresh / 隐藏 / 截图都用它 */
@@ -419,46 +415,20 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
     }
 
     /**
-     * 弹出/收起共用这一步：`p` 是同一个进度量，0 = 完全合拢在球心，1 = 完全展开。
-     *
-     * 之所以不用 `ViewPropertyAnimator`：它按"当前值→目标值"建动画，中途 `cancel()` 之后
-     * 再起一个反向动画，起点是那一刻的插值、目标却是写死的 1/0.86 —— 于是在"还在弹出的
-     * 半路上被关掉"时，面板会先往回长到最大再消失，也就是用户看到的"又往最大放了一次"。
-     * 现在 alpha/scale 全部由 p 推出来，反向动画就是从当前位置接着缩回去。
+     * 收起动画：**不动窗口**，只把 `panelMorph` 从 1 跑到 0 —— `FloatingView` 在自己的
+     * canvas 里朝球心缩小并淡出。窗口全程不透明、尺寸不变，所以中间任何一帧画出来的都是
+     * 我们的深色面板，不可能闪出"默认白底黑图标"，也不会出现窗口属性的中间态。
      */
-    private fun applyPanelProgress(pv: FloatingView, p: Float) {
-        val s = PANEL_MIN_SCALE + (1f - PANEL_MIN_SCALE) * p
-        pv.scaleX = s
-        pv.scaleY = s
-        // 透明度比尺寸涨得快一点：前 2/3 段就已经不透明，看着是"弹出来"而不是"淡出来"
-        pv.alpha = (p * 1.6f).coerceIn(0f, 1f)
-    }
-
-    private fun startPanelAnim(
-        pv: FloatingView,
-        from: Float,
-        to: Float,
-        durationMs: Long,
-        interpolator: android.animation.TimeInterpolator,
-        endAction: (() -> Unit)?
-    ) {
+    private fun startCloseAnim(pv: FloatingView, onDone: () -> Unit) {
         cancelPanelAnim()
-        panelProgress = from
-        applyPanelProgress(pv, from)
-        if (durationMs <= 0L) {
-            panelProgress = to
-            applyPanelProgress(pv, to)
-            endAction?.invoke()
+        if (CLOSE_MS <= 0L) {
+            onDone()
             return
         }
-        val anim = ValueAnimator.ofFloat(from, to)
-        anim.duration = durationMs
-        anim.interpolator = interpolator
-        anim.addUpdateListener {
-            val p = it.animatedValue as Float
-            panelProgress = p
-            applyPanelProgress(pv, p)
-        }
+        val anim = ValueAnimator.ofFloat(1f, 0f)
+        anim.duration = CLOSE_MS
+        anim.interpolator = CLOSE_INTERPOLATOR
+        anim.addUpdateListener { pv.setPanelMorph(it.animatedValue as Float) }
         var cancelled = false
         anim.addListener(object : android.animation.AnimatorListenerAdapter() {
             override fun onAnimationCancel(animation: android.animation.Animator) {
@@ -467,17 +437,18 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
 
             override fun onAnimationEnd(animation: android.animation.Animator) {
                 if (panelAnim === animation) panelAnim = null
-                if (!cancelled) endAction?.invoke()
+                if (!cancelled) onDone()
             }
         })
         panelAnim = anim
         anim.start()
     }
 
-    private fun openDurationMs(): Long {
+    /** 格子的淡入时长：短一点，别让"格子慢慢亮"读成"面板在闪" */
+    private fun cellsInDurationMs(): Long {
         val ms = store.current.animMs
         if (ms <= 0) return 0L
-        return ms.coerceIn(OPEN_MS_MIN, OPEN_MS_MAX).toLong()
+        return ms.coerceIn(CELLS_IN_MIN, CELLS_IN_MAX).toLong()
     }
 
     // ---------------- 整屏透明遮罩 ----------------
@@ -677,7 +648,7 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         panelView = null
         panelParams = null
 
-        if (!animated || panelProgress <= 0.02f) {
+        if (!animated) {
             // 硬收：拖动画中断、截图、隐藏这些场景要立刻干净，不留过渡帧
             cancelPanelAnim()
             runCatching { wm.removeView(pv) }
@@ -687,11 +658,11 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
             return
         }
 
-        // 收起 = 从"当前进度"接着缩回球心并淡出，落定那一帧再把球和图标一起显形。
-        // 注意起点用的是 panelProgress（可能还在弹出半路上），不是写死的 1 —— 否则
-        // 半路被关掉时会先跳回满尺寸再消失（"又往最大放了一次"的来源）。
+        // 收起 = 面板在**自己的 canvas 里**朝球心缩下去并淡出（`panelMorph` 1→0），
+        // 窗口的 alpha/scale/尺寸一动不动，所以不存在"先把面板摆到某个中间态"的帧；
+        // 落定那一帧摘窗、球和图标一起显形。
         closingPanel = pv
-        startPanelAnim(pv, panelProgress, 0f, CLOSE_MS, CLOSE_INTERPOLATOR) {
+        startCloseAnim(pv) {
             runCatching { wm.removeView(pv) }
             if (closingPanel === pv) closingPanel = null
             removeScrim()
@@ -1153,15 +1124,11 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
             WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
 
         /**
-         * 面板：0 = 合拢在球心，1 = 完全展开；alpha/scale 都由这个进度推出来。
-         * 最小缩放不做 0（0 会让窗口首帧基本什么都画不出来，看起来像"没动画直接闪没了"）。
+         * 面板入场：**窗口级不做 alpha/scale 动画**（第一帧就是 100% 的不透明面板），
+         * 只有格子的图标依次淡入，时长取这里（跟设置里的「动画时长」走）。
          */
-        private const val PANEL_MIN_SCALE = 0.78f
-        /** 弹出：起步快、尾巴稳，收在 1.0 不做 >1 的过冲（过冲会把最远那条边裁掉一两 dp） */
-        private val OPEN_INTERPOLATOR: android.animation.TimeInterpolator =
-            PathInterpolator(0.18f, 0.9f, 0.26f, 1f)
-        private const val OPEN_MS_MIN = 140
-        private const val OPEN_MS_MAX = 280
+        private const val CELLS_IN_MIN = 110
+        private const val CELLS_IN_MAX = 200
 
         /** 收起比弹出短一点，但**不能短到看不出动画**：140ms 且曲线后置时只有 3~4 帧，像直接闪掉 */
         private const val CLOSE_MS = 200L
