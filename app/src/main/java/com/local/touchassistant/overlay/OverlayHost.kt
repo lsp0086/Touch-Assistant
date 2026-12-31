@@ -55,6 +55,21 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
      */
     private var panelView: FloatingView? = null
     private var panelParams: WindowManager.LayoutParams? = null
+    /** 正在播收起动画的那块面板：窗口已经不是 panelView 了，但还没摘掉 */
+    private var closingPanel: FloatingView? = null
+
+    /**
+     * 面板开着时铺的一层**整屏透明遮罩窗**（不画任何东西，只吃触摸）：
+     *  - add 顺序是 球窗 → 遮罩 → 面板，所以遮罩在球上面、面板下面；
+     *  - 屏幕任何位置按下都先落在这层上（触摸模态，不像以前 `NOT_TOUCH_MODAL` 那样"既收起又穿透"）；
+     *  - 按下就收面板，**整条手势（含 UP）都留在遮罩里**，绝不把这一击交给下面的应用。
+     *
+     * 以前收面板靠面板窗的 `FLAG_WATCH_OUTSIDE_TOUCH` + `ACTION_OUTSIDE`，问题是那一下触摸
+     * 同时也落到了下层 App："点空白处收起面板"顺手把下面的按钮/游戏点了一下，被当成误点、
+     * 两次点得近一点还会变成误双击。遮罩就是为这件事加的。
+     */
+    private var scrimView: View? = null
+    private var scrimParams: WindowManager.LayoutParams? = null
 
     /** 实测出来的「params 坐标 - 实际屏幕坐标」偏差，只在首次布局时测一次 */
     private var originDeltaX = 0f
@@ -307,10 +322,24 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         return RectF(left, top, left + size, top + size)
     }
 
-    /** 面板窗口入场：add 之后在自己的 surface 里轻淡入 + 从 0.94 放大，不动窗口尺寸 */
+    /**
+     * 面板窗口入场（参考 FV 悬浮球 / Floating-Touch 这类开源面板的弹法）：
+     *
+     *  1. 先铺整屏透明遮罩，再 add 面板窗 —— 顺序决定层级，遮罩在下、面板在上；
+     *  2. 面板的**缩放原点放在球心**（`pivotX/pivotY` 是窗口内坐标，要减掉 rect.left/top），
+     *     于是面板是"从球的位置长出来"，而不是在屏幕中间凭空放大；
+     *  3. 窗口尺寸全程不变，只用 View 的 alpha + scale 做入场（0.72→1），
+     *     曲线 `PathInterpolator(0.18, 0.90, 0.26, 1.0)` —— 起步快、尾巴稳，不做 >1 的过冲；
+     *  4. 面板里的 9 个格子按"离中心格多远"依次亮起（`animateCellsIn`），做出从球里散开的层次。
+     */
     private fun addPanel(kind: PanelKind) {
+        // 上一次收起的动画可能还没播完，先掐掉，避免新旧两块面板叠在一起
+        dropClosingPanel()
+
         val rect = panelRectFor()
         val cfg = store.current
+        addScrim()
+
         val lp = WindowManager.LayoutParams(
             rect.width().toInt().coerceAtLeast(1),
             rect.height().toInt().coerceAtLeast(1),
@@ -331,25 +360,125 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
             PointF(rect.centerX(), rect.centerY()),
             rect.left, rect.top, 0f, 0f
         )
-        pv.alpha = 0f
-        pv.scaleX = 0.94f
-        pv.scaleY = 0.94f
-        if (!runCatching { wm.addView(pv, lp) }.isSuccess) return
+        // 缩放原点 = 球心在面板窗口里的位置。球贴边时面板会被往里挤，两者中心不重合，
+        // 原点必须跟着球走，弹出来才像"球绽开"而不是"面板自己放大"。
+        pv.pivotX = ballCenter.x - rect.left
+        pv.pivotY = ballCenter.y - rect.top
+
+        val dur = openDurationMs()
+        if (dur <= 0L) {
+            pv.alpha = 1f
+        } else {
+            pv.alpha = 0f
+            pv.scaleX = OPEN_SCALE
+            pv.scaleY = OPEN_SCALE
+        }
+        if (!runCatching { wm.addView(pv, lp) }.isSuccess) {
+            removeScrim()
+            return
+        }
         panelView = pv
         panelParams = lp
+        if (dur <= 0L) {
+            pv.animateCellsIn(0)
+            return
+        }
         pv.animate()
             .alpha(1f).scaleX(1f).scaleY(1f)
-            .setDuration(140)
-            .setInterpolator(PathInterpolator(0.2f, 0.8f, 0.2f, 1f))
+            .setDuration(dur)
+            .setInterpolator(OPEN_INTERPOLATOR)
             .start()
+        // 格子稍晚一点开始扩散，别让"整体弹出"和"格子亮起"糊成一团
+        pv.animateCellsIn(dur + 60)
     }
 
+    /** 硬收（不停留、不播动画）：detach / refresh / 隐藏 / 截图都用它 */
     private fun removePanel() {
-        val pv = panelView ?: return
+        dropClosingPanel()
+        val pv = panelView
+        if (pv == null) {
+            removeScrim()
+            return
+        }
         panelView = null
         panelParams = null
         pv.animate().cancel()
         runCatching { wm.removeView(pv) }
+        removeScrim()
+    }
+
+    private fun dropClosingPanel() {
+        val pv = closingPanel ?: return
+        closingPanel = null
+        pv.animate().cancel()
+        runCatching { wm.removeView(pv) }
+    }
+
+    private fun openDurationMs(): Long {
+        val ms = store.current.animMs
+        if (ms <= 0) return 0L
+        return ms.coerceIn(OPEN_MS_MIN, OPEN_MS_MAX).toLong()
+    }
+
+    // ---------------- 整屏透明遮罩 ----------------
+
+    private fun addScrim() {
+        if (scrimView != null) return
+        val b = info.bounds
+        val lp = WindowManager.LayoutParams(
+            b.width().coerceAtLeast(1), b.height().coerceAtLeast(1),
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            // 触摸模态（不带 NOT_TOUCH_MODAL / NOT_TOUCHABLE）：整屏的触摸都归它，
+            // 一笔都漏不到下面的应用。也不带 WATCH_OUTSIDE_TOUCH —— 它自己就是整块屏幕。
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = b.left
+            y = b.top
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+        // 就算开了「系统截图时隐身」也不给遮罩挂 FLAG_SECURE：它是全屏透明，
+        // 挂上 SECURE 反而会在截图/录屏里留一整块直角打码块。
+        val v = ScrimView()
+        if (runCatching { wm.addView(v, lp) }.isSuccess) {
+            scrimView = v
+            scrimParams = lp
+        }
+    }
+
+    private fun removeScrim() {
+        val v = scrimView ?: return
+        scrimView = null
+        scrimParams = null
+        runCatching { wm.removeView(v) }
+    }
+
+    /**
+     * 整屏透明遮罩：不画东西，只负责"点哪里都算点空白"。
+     *
+     * 按下就关面板（手感要跟手），但**遮罩留到这条手势结束再摘** —— 先摘的话，
+     * 同一次按压的 UP 会被系统重新派发给下面的应用，等于又变回"误点一下"。
+     */
+    private inner class ScrimView : View(service) {
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    if (panelView != null) collapse(true)
+                    return true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    // 收起动画还在播时不用管，它的收尾会摘遮罩
+                    if (panelView == null && closingPanel == null) removeScrim()
+                    return true
+                }
+            }
+            return true
+        }
     }
 
     /** 球显形/隐身：只改可见性和可触摸标志，窗口不摘、不换尺寸，所以不会闪 */
@@ -466,19 +595,52 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
             return
         }
         resetHalfHide()
-        // 球原地不动、直接隐身；面板另开一个窗口出现在球旁边。
-        // 注意顺序：先加面板再隐藏球没意义（面板已在球窗口之上），这里先隐藏球，
-        // 球那一帧的 flag 更新是 post 的，短暂重叠肉眼看不到。
+        // 球原地不动、直接隐身；面板（连同整屏遮罩）另开窗口出现在球旁边。
+        // 顺序：先把球置为不可见/不可触摸，再 add 遮罩、再 add 面板 —— 遮罩的 flag 更新是
+        // post 到帧末的，短暂重叠肉眼看不到。
         setBallShown(false)
         addPanel(kind)
     }
 
     fun collapse(animated: Boolean = true) {
-        if (panelView == null) return
-        // 收起就显示：面板窗口直接摘掉、球立刻显形，不做淡出、不留空档
-        removePanel()
-        setBallShown(true)
-        view?.wakeFromIdle()
+        val pv = panelView
+        if (pv == null) {
+            // 已经在收（或本来就没开）：别在这里把遮罩抽走，等收起动画自己收尾
+            if (closingPanel == null) removeScrim()
+            return
+        }
+        panelView = null
+        panelParams = null
+        pv.animate().cancel()
+
+        if (!animated) {
+            // 硬收：拖动画中断、截图、隐藏这些场景要立刻干净，不留过渡帧
+            runCatching { wm.removeView(pv) }
+            removeScrim()
+            setBallShown(true)
+            view?.wakeFromIdle()
+            return
+        }
+
+        // 收起 = 面板缩回球的位置并淡出，落定那一帧再把球和图标一起显形。
+        // 球提前显形的话会跟"半透明的面板"叠一下，看着像两个东西同时在那儿。
+        closingPanel = pv
+        pv.animate()
+            .alpha(0f)
+            .scaleX(CLOSE_SCALE)
+            .scaleY(CLOSE_SCALE)
+            .setDuration(CLOSE_MS)
+            .setInterpolator(CLOSE_INTERPOLATOR)
+            .withEndAction {
+                runCatching { wm.removeView(pv) }
+                if (closingPanel === pv) closingPanel = null
+                removeScrim()
+                if (panelView == null) {
+                    setBallShown(true)
+                    view?.wakeFromIdle()
+                }
+            }
+            .start()
     }
 
     /** 吸附到最近的屏幕边缘，并把位置写回配置 */
@@ -922,5 +1084,20 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
             WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+
+        /**
+         * 面板弹出：原点在球心，0.72→1 的快速放大 + 淡入。
+         * 曲线收在 1.0 **不做回弹过冲** —— 窗口尺寸就是面板尺寸，scale>1 那几个帧
+         * 会把最远那条边裁掉一两个 dp，看着像边上被削了一块。
+         */
+        private const val OPEN_SCALE = 0.72f
+        private val OPEN_INTERPOLATOR = PathInterpolator(0.18f, 0.90f, 0.26f, 1.0f)
+        private const val OPEN_MS_MIN = 120
+        private const val OPEN_MS_MAX = 260
+
+        /** 收起：缩回球的方向 + 快出曲线（收比开快，手感更利落） */
+        private const val CLOSE_MS = 140L
+        private const val CLOSE_SCALE = 0.86f
+        private val CLOSE_INTERPOLATOR = PathInterpolator(0.4f, 0f, 1f, 1f)
     }
 }

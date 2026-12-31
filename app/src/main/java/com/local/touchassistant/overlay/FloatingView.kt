@@ -96,6 +96,14 @@ class FloatingView(
     private var swapAnimator: ValueAnimator? = null
     /** 面板间切换的淡入脉冲：0=刚切换，1=稳定 */
     private var swapPulse = 1f
+    /** 面板窗专用：9 个格子依次亮起的进度，0=全暗、1=全部就位 */
+    private var cellAppear = 1f
+    private var appearAnimator: ValueAnimator? = null
+    /**
+     * 入场保护截止时间：面板刚弹出来这一小会儿不认格子点击。
+     * 目的是"开面板那一下的连点/余指"不要误点到格子上（尤其双击第二下会落在面板中心 = 收起）。
+     */
+    private var inputArmedAt = 0L
     private var pressedCell = -1
     /** 闲置时的球体不透明度：默认 170，可在设置里调（core/Config.idleAlpha） */
     private fun idleAlphaCfg(): Float = host.config().idleAlpha.coerceIn(30, 255).toFloat()
@@ -183,6 +191,32 @@ class FloatingView(
         invalidate()
     }
 
+    /**
+     * 面板入场：格子按"离中心格多远"依次亮起，配合窗口整体从球心放大，
+     * 做出开源悬浮面板那种"从球里散开"的层次（不是九格同时硬闪一下）。
+     */
+    fun animateCellsIn(durationMs: Long = 240) {
+        if (!panelOnly) return
+        appearAnimator?.cancel()
+        inputArmedAt = SystemClock.uptimeMillis() + INPUT_GUARD_MS
+        if (durationMs <= 0L) {
+            cellAppear = 1f
+            invalidate()
+            return
+        }
+        cellAppear = 0f
+        swapPulse = 1f
+        val anim = ValueAnimator.ofFloat(0f, 1f)
+        anim.duration = durationMs
+        anim.interpolator = PathInterpolator(0.2f, 0.72f, 0.2f, 1f)
+        anim.addUpdateListener {
+            cellAppear = it.animatedValue as Float
+            invalidate()
+        }
+        appearAnimator = anim
+        anim.start()
+    }
+
     fun open(kind: PanelKind) {
         lastPanel = kind
         val current = phase
@@ -231,7 +265,11 @@ class FloatingView(
         animator = null
         swapAnimator?.cancel()
         swapAnimator = null
+        appearAnimator?.cancel()
+        appearAnimator = null
         swapPulse = 1f
+        cellAppear = 1f
+        inputArmedAt = 0L
         progress = 0f
         pressedCell = -1
         setPhase(Phase.Collapsed)
@@ -373,7 +411,7 @@ class FloatingView(
 
     private fun drawCells(canvas: Canvas, cfg: Config, body: RectF, t: Float) {
         val panel = phase.panelKind ?: lastPanel
-        val alpha = ((t - 0.12f) / 0.88f).coerceIn(0f, 1f) * (0.28f + 0.72f * swapPulse)
+        val baseAlpha = ((t - 0.12f) / 0.88f).coerceIn(0f, 1f) * (0.28f + 0.72f * swapPulse)
         val pad = cellEdge(body.width())
         val cell = (body.width() - pad * 2f) / 3f
         val iconSize = cell * 0.44f
@@ -382,14 +420,31 @@ class FloatingView(
         for (i in 0 until 9) {
             val col = i % 3
             val row = i / 3
+            // 入场扩散：离中心格越远的格子越晚亮（角 0.42 的延迟，边 0.30，中心 0），
+            // 每个格子自己再叠一个 0.86→1 的小缩放，看起来是"从中间散开"而不是整体闪现
+            val dist = if (panelOnly) hypot(col - 1f, row - 1f) / 1.4142f else 0f
+            val delay = 0.42f * dist
+            val local = if (delay <= 0f) cellAppear
+            else ((cellAppear - delay) / (1f - delay)).coerceIn(0f, 1f)
+            val a = baseAlpha * local
+            if (a <= 0.005f) continue
+
             val left = body.left + pad + col * cell
             val top = body.top + pad + row * cell
             val cxc = left + cell / 2f
             val cyc = top + cell / 2f
 
+            canvas.save()
+            if (local < 0.999f) {
+                val s = 0.86f + 0.14f * local
+                canvas.translate(cxc, cyc)
+                canvas.scale(s, s)
+                canvas.translate(-cxc, -cyc)
+            }
+
             if (pressedCell == i) {
                 highlightPaint.color = cfg.accentColor
-                highlightPaint.alpha = (46 * alpha).toInt()
+                highlightPaint.alpha = (46 * a).toInt()
                 val hr = cell * 0.5f
                 canvas.drawRoundRect(
                     RectF(cxc - hr, cyc - hr, cxc + hr, cyc + hr),
@@ -406,7 +461,7 @@ class FloatingView(
             when {
                 isEmpty -> {
                     fillPaint.color = cfg.iconColor
-                    fillPaint.alpha = (40 * alpha).toInt()
+                    fillPaint.alpha = (40 * a).toInt()
                     canvas.drawCircle(cxc, cyc, cell * 0.055f, fillPaint)
                 }
 
@@ -415,7 +470,7 @@ class FloatingView(
                     if (bmp != null) {
                         val s = cell * 0.52f
                         val dst = RectF(cxc - s / 2f, cyc - s / 2f - cell * 0.06f, cxc + s / 2f, cyc + s / 2f - cell * 0.06f)
-                        fillPaint.alpha = (255 * alpha).toInt()
+                        fillPaint.alpha = (255 * a).toInt()
                         canvas.drawBitmap(bmp, null, dst, fillPaint)
                     }
                 }
@@ -426,36 +481,38 @@ class FloatingView(
                     iconPaint.strokeWidth = cell * 0.07f
                     iconPaint.strokeCap = Paint.Cap.ROUND
                     iconPaint.color = cfg.iconColor
-                    iconPaint.alpha = (255 * alpha).toInt()
+                    iconPaint.alpha = (255 * a).toInt()
                     val r = cell * 0.13f
                     canvas.drawLine(cxc - r, cyc - r, cxc + r, cyc + r, iconPaint)
                     canvas.drawLine(cxc + r, cyc - r, cxc - r, cyc + r, iconPaint)
                 }
 
                 else -> {
-                    iconPaint.alpha = (255 * alpha).toInt()
+                    iconPaint.alpha = (255 * a).toInt()
                     Glyphs.draw(
                         canvas, iconPaint, action,
                         cxc - iconSize / 2f, cyc - iconSize / 2f - cell * 0.03f,
-                        iconSize, withAlpha(cfg.iconColor, (255 * alpha).toInt())
+                        iconSize, withAlpha(cfg.iconColor, (255 * a).toInt())
                     )
                 }
             }
 
             // 文字标签
-            if (alpha > 0.75f) {
+            if (a > 0.75f) {
                 val label = when {
                     panel == PanelKind.FAVORITES && i != 4 -> host.favoriteLabel(i)
                     i == 4 && action == ActionId.NONE -> "收起"
                     else -> action.short
                 }
                 if (!label.isNullOrEmpty()) {
-                    textPaint.color = withAlpha(cfg.iconColor, (200 * ((alpha - 0.75f) / 0.25f)).toInt())
+                    textPaint.color = withAlpha(cfg.iconColor, (200 * ((a - 0.75f) / 0.25f)).toInt())
                     // 按格子宽度省略，而不是硬截前 4 个字
                     val shown = TextUtils.ellipsize(label, textPaint, cell * 0.92f, TextUtils.TruncateAt.END).toString()
                     canvas.drawText(shown, cxc, top + cell * 0.90f, textPaint)
                 }
             }
+
+            canvas.restore()
         }
     }
 
@@ -543,7 +600,8 @@ class FloatingView(
                 idleAt = Long.MAX_VALUE
                 host.onBallTouchDown()
                 if (phase.isOpenish) {
-                    pressedCell = cellAt(event.rawX, event.rawY)
+                    // 入场保护期内的按下不给高亮，也不记命中格
+                    pressedCell = if (armedNow()) cellAt(event.rawX, event.rawY) else -1
                     invalidate()
                     return true
                 }
@@ -593,6 +651,9 @@ class FloatingView(
                     val index = pressedCell
                     pressedCell = -1
                     invalidate()
+                    // 入场保护期：这一下既不算点格子、也不算点空白，直接丢掉。
+                    // 否则"连点两下开面板"的第二下会落在面板中心（= 收起），看着像双击被识别错了。
+                    if (!armedNow()) return true
                     if (index >= 0) host.onCellTap(phase.panelKind ?: lastPanel, index) else host.onEmptyTap()
                     return true
                 }
@@ -641,6 +702,9 @@ class FloatingView(
         host.onBallDragEnd()
         restartIdleTimer()
     }
+
+    /** 面板是否已过入场保护期（过了才认点击） */
+    private fun armedNow(): Boolean = SystemClock.uptimeMillis() >= inputArmedAt
 
     private fun handleTap() {
         val cfg = host.config()
@@ -709,6 +773,13 @@ class FloatingView(
         handler.removeCallbacks(ticker)
         handler.removeCallbacksAndMessages(null)
         animator?.cancel()
+        appearAnimator?.cancel()
+        appearAnimator = null
         super.onDetachedFromWindow()
+    }
+
+    private companion object {
+        /** 面板弹出后的入场保护窗口：这段时间内的点击不算格子/空白 */
+        const val INPUT_GUARD_MS = 180L
     }
 }
