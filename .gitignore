@@ -1,0 +1,43 @@
+# ============================================================
+# 这个仓库只放"源码 + 文档 + 截图"，不放构建产物和发布件。
+# 构建缓存（.gradle/、.kotlin/）与导出目录（dist/）都由
+# ./build.command 本地产出，跑完就清掉，不进 git、不上服务器。
+# ============================================================
+
+# ---- Gradle / Android 构建产物 ----
+.gradle/
+.kotlin/
+build/
+*/build/
+.externalNativeBuild/
+.cxx/
+captures/
+*.hprof
+*.class
+*.apk.idsig
+
+# ---- 发布件：APK 及 md5 由 build.command 导出到 dist/，只留本地 ----
+dist/
+
+# ---- IDE / 编辑器 ----
+.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+out/
+
+# ---- macOS ----
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# ---- 构建脚本临时文件 ----
+*.log.tmp
+*.orig
+*.rej
+
+# 说明：
+#  - keystore/（固定签名）与 screenshots/（README 引用的配图）是**故意入库**的，别加进来。
+#  - local.properties（sdk.dir）也保留在库里，新机器 clone 下来可以直接跑 build.command。
