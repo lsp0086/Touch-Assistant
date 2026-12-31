@@ -5,6 +5,7 @@
 - 反编译分析见上一级目录：`TouchAssistant-2.38-实现逻辑拆解.md`
 - 包名 `com.local.touchassistant`，minSdk 31（Android 12）、targetSdk 35
 - 构建：`./build.command`（一键 release：清理 → 编译 → 导出 `dist/` → 再清理），或 Android Studio 直接 Run
+- 仓库范围：只提交源码 / 文档 / `screenshots/` / `keystore/`；`.gradle/`、`.kotlin/`、`build/`、`dist/`（APK + md5）都被 `.gitignore` 排除，构建产物只在本地
 
 ---
 
