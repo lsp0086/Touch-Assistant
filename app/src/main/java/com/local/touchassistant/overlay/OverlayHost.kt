@@ -18,6 +18,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -31,11 +32,12 @@ import com.local.touchassistant.core.PanelKind
 import kotlin.math.abs
 
 /**
- * 窗口宿主。只有一个 overlay 窗口：
- *  - 收起态：窗口 = 球的包围盒，触摸只落在球上，其它区域完全穿透；
- *  - 展开态：窗口 = 九宫格面板的包围盒，触摸只遮住面板，配合 FLAG_WATCH_OUTSIDE_TOUCH
- *    拿到 ACTION_OUTSIDE 实现「点外面收起」，不再像原版那样整屏吃掉触摸。
- *  - 隐藏态：窗口整个摘掉，只在屏幕左右两侧留一根极窄的感应条用于「滑进来唤出」。
+ * 窗口宿主。一共三个 overlay 窗口，按需增删：
+ *  - 球窗：尺寸恒为球的包围盒，只在球上吃触摸，其它区域完全穿透；
+ *  - 收起的球：窗口不摘、不改尺寸，只把可见性关掉；
+ *  - 展开的面板：另开一个窗口，尺寸恒为面板包围盒（全程不改尺寸，开合只动 alpha/scale）；
+ *  - 面板开着时的遮罩：整屏透明、触摸模态，点哪儿都算点空白 —— 下层应用再也收不到这一击。
+ *  - 隐藏态：三个窗口全摘掉，只在屏幕左右两侧留一根极窄的感应条用于「滑进来唤出」。
  */
 class OverlayHost(private val service: AccessibilityService) : FloatingView.Host {
 
@@ -57,6 +59,11 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
     private var panelParams: WindowManager.LayoutParams? = null
     /** 正在播收起动画的那块面板：窗口已经不是 panelView 了，但还没摘掉 */
     private var closingPanel: FloatingView? = null
+    /** 遮罩铺上的时刻：之后一小段时间内的按下不算"点空白" */
+    private var scrimArmedAt = 0L
+    /** 面板弹出/收起的统一进度：0 = 合拢在球心，1 = 完全展开 */
+    private var panelProgress = 0f
+    private var panelAnim: ValueAnimator? = null
 
     /**
      * 面板开着时铺的一层**整屏透明遮罩窗**（不画任何东西，只吃触摸）：
@@ -328,8 +335,9 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
      *  1. 先铺整屏透明遮罩，再 add 面板窗 —— 顺序决定层级，遮罩在下、面板在上；
      *  2. 面板的**缩放原点放在球心**（`pivotX/pivotY` 是窗口内坐标，要减掉 rect.left/top），
      *     于是面板是"从球的位置长出来"，而不是在屏幕中间凭空放大；
-     *  3. 窗口尺寸全程不变，只用 View 的 alpha + scale 做入场（0.72→1），
-     *     曲线 `PathInterpolator(0.18, 0.90, 0.26, 1.0)` —— 起步快、尾巴稳，不做 >1 的过冲；
+     *  3. 窗口尺寸全程不变，alpha + scale 都由**同一条进度** `panelProgress` 推出来
+     *     （0 = 合拢在球心，1 = 完全展开），开和关是同一个量在正/反方向跑 —— 中途反向
+     *     直接从当前位置接着走，不会跳回某个端点；
      *  4. 面板里的 9 个格子按"离中心格多远"依次亮起（`animateCellsIn`），做出从球里散开的层次。
      */
     private fun addPanel(kind: PanelKind) {
@@ -344,7 +352,9 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
             rect.width().toInt().coerceAtLeast(1),
             rect.height().toInt().coerceAtLeast(1),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            baseFlags(cfg),
+            // 面板窗**不要** WATCH_OUTSIDE_TOUCH：收面板已经交给整屏遮罩了，
+            // 留着它只会在某些 ROM 上凭空收到一个 ACTION_OUTSIDE，把刚弹出的面板立刻关掉。
+            panelFlags(cfg),
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -364,32 +374,20 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         // 原点必须跟着球走，弹出来才像"球绽开"而不是"面板自己放大"。
         pv.pivotX = ballCenter.x - rect.left
         pv.pivotY = ballCenter.y - rect.top
+        // add 之前就把第一帧定在"合拢"状态，避免窗口首帧以满尺寸闪一下
+        applyPanelProgress(pv, 0f)
 
-        val dur = openDurationMs()
-        if (dur <= 0L) {
-            pv.alpha = 1f
-        } else {
-            pv.alpha = 0f
-            pv.scaleX = OPEN_SCALE
-            pv.scaleY = OPEN_SCALE
-        }
         if (!runCatching { wm.addView(pv, lp) }.isSuccess) {
             removeScrim()
             return
         }
         panelView = pv
         panelParams = lp
-        if (dur <= 0L) {
-            pv.animateCellsIn(0)
-            return
-        }
-        pv.animate()
-            .alpha(1f).scaleX(1f).scaleY(1f)
-            .setDuration(dur)
-            .setInterpolator(OPEN_INTERPOLATOR)
-            .start()
+
+        val dur = openDurationMs()
+        startPanelAnim(pv, 0f, 1f, dur, OPEN_INTERPOLATOR, null)
         // 格子稍晚一点开始扩散，别让"整体弹出"和"格子亮起"糊成一团
-        pv.animateCellsIn(dur + 60)
+        pv.animateCellsIn(if (dur <= 0L) 0 else dur + 60)
     }
 
     /** 硬收（不停留、不播动画）：detach / refresh / 隐藏 / 截图都用它 */
@@ -402,16 +400,78 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         }
         panelView = null
         panelParams = null
-        pv.animate().cancel()
+        cancelPanelAnim()
         runCatching { wm.removeView(pv) }
         removeScrim()
     }
 
     private fun dropClosingPanel() {
+        cancelPanelAnim()
         val pv = closingPanel ?: return
         closingPanel = null
-        pv.animate().cancel()
         runCatching { wm.removeView(pv) }
+    }
+
+    private fun cancelPanelAnim() {
+        val anim = panelAnim ?: return
+        panelAnim = null
+        anim.cancel()
+    }
+
+    /**
+     * 弹出/收起共用这一步：`p` 是同一个进度量，0 = 完全合拢在球心，1 = 完全展开。
+     *
+     * 之所以不用 `ViewPropertyAnimator`：它按"当前值→目标值"建动画，中途 `cancel()` 之后
+     * 再起一个反向动画，起点是那一刻的插值、目标却是写死的 1/0.86 —— 于是在"还在弹出的
+     * 半路上被关掉"时，面板会先往回长到最大再消失，也就是用户看到的"又往最大放了一次"。
+     * 现在 alpha/scale 全部由 p 推出来，反向动画就是从当前位置接着缩回去。
+     */
+    private fun applyPanelProgress(pv: FloatingView, p: Float) {
+        val s = PANEL_MIN_SCALE + (1f - PANEL_MIN_SCALE) * p
+        pv.scaleX = s
+        pv.scaleY = s
+        // 透明度比尺寸涨得快一点：前 2/3 段就已经不透明，看着是"弹出来"而不是"淡出来"
+        pv.alpha = (p * 1.6f).coerceIn(0f, 1f)
+    }
+
+    private fun startPanelAnim(
+        pv: FloatingView,
+        from: Float,
+        to: Float,
+        durationMs: Long,
+        interpolator: android.animation.TimeInterpolator,
+        endAction: (() -> Unit)?
+    ) {
+        cancelPanelAnim()
+        panelProgress = from
+        applyPanelProgress(pv, from)
+        if (durationMs <= 0L) {
+            panelProgress = to
+            applyPanelProgress(pv, to)
+            endAction?.invoke()
+            return
+        }
+        val anim = ValueAnimator.ofFloat(from, to)
+        anim.duration = durationMs
+        anim.interpolator = interpolator
+        anim.addUpdateListener {
+            val p = it.animatedValue as Float
+            panelProgress = p
+            applyPanelProgress(pv, p)
+        }
+        var cancelled = false
+        anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationCancel(animation: android.animation.Animator) {
+                cancelled = true
+            }
+
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+                if (panelAnim === animation) panelAnim = null
+                if (!cancelled) endAction?.invoke()
+            }
+        })
+        panelAnim = anim
+        anim.start()
     }
 
     private fun openDurationMs(): Long {
@@ -447,6 +507,7 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         if (runCatching { wm.addView(v, lp) }.isSuccess) {
             scrimView = v
             scrimParams = lp
+            scrimArmedAt = SystemClock.uptimeMillis()
         }
     }
 
@@ -467,6 +528,10 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         override fun onTouchEvent(event: MotionEvent): Boolean {
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    // 遮罩铺上后 SCRIM_GUARD_MS 内的按下不认：这一下基本就是"把面板点出来的那一下"
+                    // （部分 ROM 会把正在进行的那一笔派发给新加的整屏模态窗口），认了就成了
+                    // 用户描述的那种"面板闪一下就消失"。吞掉而不是放行，仍然不漏到下层。
+                    if (SystemClock.uptimeMillis() - scrimArmedAt < SCRIM_GUARD_MS) return true
                     if (panelView != null) collapse(true)
                     return true
                 }
@@ -611,10 +676,10 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         }
         panelView = null
         panelParams = null
-        pv.animate().cancel()
 
-        if (!animated) {
+        if (!animated || panelProgress <= 0.02f) {
             // 硬收：拖动画中断、截图、隐藏这些场景要立刻干净，不留过渡帧
+            cancelPanelAnim()
             runCatching { wm.removeView(pv) }
             removeScrim()
             setBallShown(true)
@@ -622,25 +687,19 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
             return
         }
 
-        // 收起 = 面板缩回球的位置并淡出，落定那一帧再把球和图标一起显形。
-        // 球提前显形的话会跟"半透明的面板"叠一下，看着像两个东西同时在那儿。
+        // 收起 = 从"当前进度"接着缩回球心并淡出，落定那一帧再把球和图标一起显形。
+        // 注意起点用的是 panelProgress（可能还在弹出半路上），不是写死的 1 —— 否则
+        // 半路被关掉时会先跳回满尺寸再消失（"又往最大放了一次"的来源）。
         closingPanel = pv
-        pv.animate()
-            .alpha(0f)
-            .scaleX(CLOSE_SCALE)
-            .scaleY(CLOSE_SCALE)
-            .setDuration(CLOSE_MS)
-            .setInterpolator(CLOSE_INTERPOLATOR)
-            .withEndAction {
-                runCatching { wm.removeView(pv) }
-                if (closingPanel === pv) closingPanel = null
-                removeScrim()
-                if (panelView == null) {
-                    setBallShown(true)
-                    view?.wakeFromIdle()
-                }
+        startPanelAnim(pv, panelProgress, 0f, CLOSE_MS, CLOSE_INTERPOLATOR) {
+            runCatching { wm.removeView(pv) }
+            if (closingPanel === pv) closingPanel = null
+            removeScrim()
+            if (panelView == null) {
+                setBallShown(true)
+                view?.wakeFromIdle()
             }
-            .start()
+        }
     }
 
     /** 吸附到最近的屏幕边缘，并把位置写回配置 */
@@ -1074,6 +1133,14 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         return f
     }
 
+    /**
+     * 面板窗的 flags：和球窗一样去掉/保留相应位，**但不带 `FLAG_WATCH_OUTSIDE_TOUCH`**。
+     * 面板外的一切已由整屏遮罩接管；面板自己再挂着 WATCH_OUTSIDE_TOUCH，只会在部分 ROM 上
+     * 凭空收到 ACTION_OUTSIDE（新增窗口时补发），把刚弹出来的面板立刻收掉。
+     */
+    private fun panelFlags(cfg: Config): Int =
+        baseFlags(cfg) and (WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH.inv())
+
     companion object {
         const val ACTION_SUMMON = "com.local.touchassistant.SUMMON"
         private const val CHANNEL = "hidden_ball"
@@ -1086,18 +1153,22 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
             WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
 
         /**
-         * 面板弹出：原点在球心，0.72→1 的快速放大 + 淡入。
-         * 曲线收在 1.0 **不做回弹过冲** —— 窗口尺寸就是面板尺寸，scale>1 那几个帧
-         * 会把最远那条边裁掉一两个 dp，看着像边上被削了一块。
+         * 面板：0 = 合拢在球心，1 = 完全展开；alpha/scale 都由这个进度推出来。
+         * 最小缩放不做 0（0 会让窗口首帧基本什么都画不出来，看起来像"没动画直接闪没了"）。
          */
-        private const val OPEN_SCALE = 0.72f
-        private val OPEN_INTERPOLATOR = PathInterpolator(0.18f, 0.90f, 0.26f, 1.0f)
-        private const val OPEN_MS_MIN = 120
-        private const val OPEN_MS_MAX = 260
+        private const val PANEL_MIN_SCALE = 0.78f
+        /** 弹出：起步快、尾巴稳，收在 1.0 不做 >1 的过冲（过冲会把最远那条边裁掉一两 dp） */
+        private val OPEN_INTERPOLATOR: android.animation.TimeInterpolator =
+            PathInterpolator(0.18f, 0.9f, 0.26f, 1f)
+        private const val OPEN_MS_MIN = 140
+        private const val OPEN_MS_MAX = 280
 
-        /** 收起：缩回球的方向 + 快出曲线（收比开快，手感更利落） */
-        private const val CLOSE_MS = 140L
-        private const val CLOSE_SCALE = 0.86f
-        private val CLOSE_INTERPOLATOR = PathInterpolator(0.4f, 0f, 1f, 1f)
+        /** 收起比弹出短一点，但**不能短到看不出动画**：140ms 且曲线后置时只有 3~4 帧，像直接闪掉 */
+        private const val CLOSE_MS = 200L
+        private val CLOSE_INTERPOLATOR: android.animation.TimeInterpolator =
+            PathInterpolator(0.25f, 0.6f, 0.3f, 1f)
+
+        /** 遮罩刚铺上的这段时间内，按下不算"点空白"（挡掉把面板点出来的那一笔被补派过来） */
+        private const val SCRIM_GUARD_MS = 120L
     }
 }
