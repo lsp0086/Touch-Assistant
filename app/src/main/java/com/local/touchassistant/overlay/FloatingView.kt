@@ -164,6 +164,13 @@ class FloatingView(
     }
 
     private fun applyIdleLook() {
+        // 按钮浮出来这段时间算"活动态"：不能把球变成半透明、更不能贴边藏半颗，
+        // 否则按钮会跟着一颗变灰/缩到屏幕外 —— 用户看到的就是"收回去半透明隐藏时按钮还在"。
+        // 这里把闲置点往后推，等按钮收回（hideButtonState 的收尾会重新计时）再走原逻辑。
+        if (buttonMorph > 0.01f) {
+            idleAt = SystemClock.uptimeMillis() + maxOf(host.config().halfHideDelayMs.toLong(), 800L)
+            return
+        }
         idleAt = Long.MAX_VALUE
         val cfg = host.config()
         if (cfg.dimWhenIdle && idleAlpha > idleAlphaCfg()) {
@@ -324,6 +331,16 @@ class FloatingView(
             invalidate()
         }
         buttonAnimator = anim
+        anim.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                if (animation !== buttonAnimator) return
+                buttonAnimator = null
+                buttonMorph = target
+                invalidate()
+                // 按钮收回去之后，球的半透明/贴边半隐才重新计时 —— 恢复原来的闲置逻辑
+                if (target <= 0f) restartIdleTimer()
+            }
+        })
         anim.start()
     }
 
@@ -543,7 +560,7 @@ class FloatingView(
             BallGlyphPainter.draw(canvas, cfg.glyph, cx, cy, size / 2f - pad, alpha, cfg.iconColor, custom)
         }
 
-        if (bm > 0.001f) drawButtonFace(canvas, cfg, cx, cy, size / 2f - pad, bm)
+        if (bm > 0.001f) drawButtonFace(canvas, cfg, cx, cy, size / 2f - pad, bm, idleFade)
         if (t > 0.12f) drawCells(canvas, cfg, RectF(body), t)
         if (morphing) canvas.restore()
         canvas.restore()
@@ -553,7 +570,9 @@ class FloatingView(
      * 浮在球面上的按钮：略小于球、带投影和强调色细环、中间画 singleTap 那个动作的图标。
      * 缩放从 0.62 起（不是 0，读起来是"从球里顶出来"而不是"凭空画一个"），透明度跟随进度。
      */
-    private fun drawButtonFace(canvas: Canvas, cfg: Config, cx: Float, cy: Float, ballR: Float, m: Float) {
+    private fun drawButtonFace(
+        canvas: Canvas, cfg: Config, cx: Float, cy: Float, ballR: Float, m: Float, fade: Float
+    ) {
         val r = ballR * 0.86f
         // 浮起的缩放：0.62 → 1.0，末段稍微收一点，避免"啪"地弹到满
         val s = 0.62f + 0.38f * m
@@ -564,12 +583,12 @@ class FloatingView(
         fillPaint.color = Color.argb((90 * m).toInt().coerceIn(0, 255), 0, 0, 0)
         canvas.drawCircle(cx, cy + 1.6f * density, r + 0.8f * density, fillPaint)
         fillPaint.color = cfg.panelColor
-        fillPaint.alpha = 255
+        fillPaint.alpha = (255 * fade).toInt().coerceIn(0, 255)
         canvas.drawCircle(cx, cy, r, fillPaint)
         // 强调色细环
         strokePaint.style = Paint.Style.STROKE
         strokePaint.strokeWidth = 1.6f * density
-        strokePaint.color = withAlpha(cfg.accentColor, 235)
+        strokePaint.color = withAlpha(cfg.accentColor, (235 * fade).toInt().coerceIn(0, 255))
         canvas.drawCircle(cx, cy, r - 0.9f * density, strokePaint)
         // 图标 = 单击动作
         val action = cfg.singleTap
@@ -578,7 +597,7 @@ class FloatingView(
             Glyphs.draw(
                 canvas, iconPaint, action,
                 cx - iconSize / 2f, cy - iconSize / 2f, iconSize,
-                withAlpha(cfg.iconColor, (255 * m).toInt().coerceIn(0, 255))
+                withAlpha(cfg.iconColor, (255 * m * fade).toInt().coerceIn(0, 255))
             )
         }
         canvas.restore()
