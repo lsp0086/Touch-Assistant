@@ -1,6 +1,8 @@
 package com.local.touchassistant.overlay
 
 import android.accessibilityservice.AccessibilityService
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.view.animation.PathInterpolator
 import android.app.Notification
@@ -10,6 +12,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.Rect
@@ -28,8 +31,12 @@ import com.local.touchassistant.action.Actions
 import com.local.touchassistant.action.ScreenShotter
 import com.local.touchassistant.core.Config
 import com.local.touchassistant.core.ConfigStore
+import com.local.touchassistant.core.PanelAnimCurve
 import com.local.touchassistant.core.PanelKind
+import com.local.touchassistant.action.Glyphs
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 /**
  * 窗口宿主。一共三个 overlay 窗口，按需增删：
@@ -372,7 +379,8 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         )
         // 窗口级 alpha/scale 恒为 1（不是 1 就意味着会出现"半透明小面板"的中间帧），
         // 缩放/淡出全部走 canvas 的 panelMorph。
-        pv.setPanelMorph(1f)
+        pv.setPanelMorph(0f)
+        pv.setMorphPivotAtBall(false)
         pv.alpha = 1f
         pv.scaleX = 1f
         pv.scaleY = 1f
@@ -383,7 +391,8 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         }
         panelView = pv
         panelParams = lp
-        pv.animateCellsIn(cellsInDurationMs())
+        // 入场只跑一条进度：panelMorph 0→1（板子从球心长出来）+ 格子延后依次亮起，曲线见设置页
+        pv.animatePanelIn(openMs(), openInterpolator())
     }
 
     /** 硬收（不停留、不播动画）：detach / refresh / 隐藏 / 截图都用它 */
@@ -421,13 +430,15 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
      */
     private fun startCloseAnim(pv: FloatingView, onDone: () -> Unit) {
         cancelPanelAnim()
-        if (CLOSE_MS <= 0L) {
+        val closeMs = closeMs()
+        if (closeMs <= 0L) {
             onDone()
             return
         }
+        pv.setMorphPivotAtBall(true)
         val anim = ValueAnimator.ofFloat(1f, 0f)
-        anim.duration = CLOSE_MS
-        anim.interpolator = CLOSE_INTERPOLATOR
+        anim.duration = closeMs
+        anim.interpolator = closeInterpolator()
         anim.addUpdateListener { pv.setPanelMorph(it.animatedValue as Float) }
         var cancelled = false
         anim.addListener(object : android.animation.AnimatorListenerAdapter() {
@@ -444,12 +455,40 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         anim.start()
     }
 
-    /** 格子的淡入时长：短一点，别让"格子慢慢亮"读成"面板在闪" */
-    private fun cellsInDurationMs(): Long {
+    /**
+     * 弹出时长：比「动画时长」稍长一点（默认 240 → 264ms）。Material 的弹层一般 200~300ms，
+     * 短于 150ms 读起来就是"闪"，长于 320ms 会显得拖。
+     */
+    private fun openMs(): Long {
         val ms = store.current.animMs
         if (ms <= 0) return 0L
-        return ms.coerceIn(CELLS_IN_MIN, CELLS_IN_MAX).toLong()
+        return (ms * 1.1f).toLong().coerceIn(OPEN_MIN, OPEN_MAX)
     }
+
+    /** 收起比弹出短一档（默认 240 → 192ms）：关得快一点才跟手 */
+    private fun closeMs(): Long {
+        val ms = store.current.animMs
+        if (ms <= 0) return 0L
+        return (ms * 0.8f).toLong().coerceIn(CLOSE_MIN, CLOSE_MAX)
+    }
+
+    private fun openInterpolator(): android.view.animation.Interpolator =
+        when (store.current.panelAnimCurve) {
+            // Material 3「强调减速」：一出现就有初速、尾段慢慢停住
+            PanelAnimCurve.STANDARD -> PathInterpolator(0.05f, 0.7f, 0.1f, 1f)
+            PanelAnimCurve.LINEAR -> android.view.animation.LinearInterpolator()
+            PanelAnimCurve.EASE_IN_OUT -> PathInterpolator(0.42f, 0f, 0.58f, 1f)
+            PanelAnimCurve.DECELERATE -> PathInterpolator(0f, 0f, 0.2f, 1f)
+        }
+
+    private fun closeInterpolator(): android.view.animation.Interpolator =
+        when (store.current.panelAnimCurve) {
+            // 收起用「强调加速」：起步慢、后段加速离开视线，不会"啪一下没了"再补一段空
+            PanelAnimCurve.STANDARD -> PathInterpolator(0.3f, 0f, 0.8f, 0.15f)
+            PanelAnimCurve.LINEAR -> android.view.animation.LinearInterpolator()
+            PanelAnimCurve.EASE_IN_OUT -> PathInterpolator(0.42f, 0f, 0.58f, 1f)
+            PanelAnimCurve.DECELERATE -> PathInterpolator(0.4f, 0f, 1f, 1f)
+        }
 
     // ---------------- 整屏透明遮罩 ----------------
 
@@ -510,6 +549,214 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     // 收起动画还在播时不用管，它的收尾会摘遮罩
                     if (panelView == null && closingPanel == null) removeScrim()
+                    return true
+                }
+            }
+            return true
+        }
+    }
+
+    // ---------------- 单击先弹的小快捷按钮 ----------------
+
+    /**
+     * 收起态单击的第一下**只弹这个圆按钮**（画的是 `singleTap` 那个动作的图标），点它才真正执行。
+     * 目的就是让"手指滑过碰了一下球"不会直接把九宫格顶出来；这一下点击本身已经照常计入
+     * 单击/双击/长按判定（判断在 FloatingView 里，跟这个按钮无关）。
+     *
+     * 它是又一个 overlay 窗口，尺寸恒等于按钮本身（和球窗一样小），除了按钮那一小块，
+     * 别处的触摸全部穿透；窗口 alpha 恒为 1，入场缩放只在它自己的 canvas 里画（跟面板一个道理）。
+     * 位置贴在球靠屏幕内侧的那一侧，越界就翻到另一侧，再越界就夹进可用区。
+     */
+    private var miniView: MiniButtonView? = null
+    private var miniParams: WindowManager.LayoutParams? = null
+    private val miniHide = Runnable { hideMiniButton(fade = true) }
+
+    private fun miniSize(): Float = max(dp(40), dp(store.current.ballSizeDp) * 0.92f)
+
+    private fun miniFlags(cfg: Config): Int =
+        baseFlags(cfg) and (WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH.inv())
+
+    /** 弹小按钮；同一颗球上再点一下就是收起它（不执行动作） */
+    private fun showMiniButton(action: ActionId) {
+        val bv = view ?: return
+        if (hidden || !attached) return
+        // 球正在被拖 / 面板已经开着的时候不该弹
+        if (bv.phase !is Phase.Collapsed) return
+        val cfg = store.current
+        val ball = dp(cfg.ballSizeDp)
+        val size = miniSize()
+        val half = size / 2f
+        val gap = dp(10)
+        val u = info.usable
+
+        // 球在左半屏就往右弹、在右半屏就往左弹：永远朝屏幕内侧，不压到边缘手势区
+        val toRight = ballCenter.x <= u.centerX()
+        var cx = if (toRight) ballCenter.x + ball / 2f + gap + half
+        else ballCenter.x - ball / 2f - gap - half
+        if (cx - half < u.left || cx + half > u.right) {
+            cx = if (toRight) ballCenter.x - ball / 2f - gap - half
+            else ballCenter.x + ball / 2f + gap + half
+        }
+        cx = cx.coerceIn(u.left + half, (u.right - half).coerceAtLeast(u.left + half))
+        val cy = ballCenter.y.coerceIn(u.top + half, (u.bottom - half).coerceAtLeast(u.top + half))
+
+        val lp = miniParams
+        if (lp == null || miniView == null) {
+            val p = WindowManager.LayoutParams(
+                size.toInt().coerceAtLeast(1), size.toInt().coerceAtLeast(1),
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                miniFlags(cfg),
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = (cx - half).toInt()
+                y = (cy - half).toInt()
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+            val mv = MiniButtonView(action)
+            if (!runCatching { wm.addView(mv, p) }.isSuccess) return
+            miniView = mv
+            miniParams = p
+            mv.playAppear()
+        } else {
+            val mv = miniView ?: return
+            lp.x = (cx - half).toInt()
+            lp.y = (cy - half).toInt()
+            runCatching { wm.updateViewLayout(mv, lp) }
+            mv.setAction(action)
+            mv.playAppear()
+        }
+        uiHandler.removeCallbacks(miniHide)
+        uiHandler.postDelayed(miniHide, MINI_SHOW_MS)
+    }
+
+    /** @param fade true 时先播一个 90ms 的缩小淡出再摘窗（超时自动消失用） */
+    private fun hideMiniButton(fade: Boolean = false) {
+        uiHandler.removeCallbacks(miniHide)
+        val mv = miniView ?: return
+        miniView = null
+        miniParams = null
+        if (fade) {
+            mv.playDisappear { runCatching { wm.removeView(mv) } }
+        } else {
+            runCatching { wm.removeView(mv) }
+        }
+    }
+
+    /** 小按钮本体：一个圆 + 动作图标，按下时圆环变强调色 */
+    private inner class MiniButtonView(action: ActionId) : View(service) {
+        private var action = action
+        private var appear = 0f
+        private var pressed = false
+        /** 刚出现这段时间内的按下不认（免得弹出来那一笔被补派到按钮上，等于一点就开） */
+        private var armedAt = 0L
+        private var animator: ValueAnimator? = null
+        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        fun setAction(id: ActionId) {
+            action = id
+            invalidate()
+        }
+
+        fun playAppear() {
+            armedAt = SystemClock.uptimeMillis() + MINI_ARM_MS
+            pressed = false
+            animator?.cancel()
+            if (appear >= 1f) {
+                invalidate()
+                return
+            }
+            val from = appear
+            animator = ValueAnimator.ofFloat(from, 1f).apply {
+                duration = MINI_IN_MS
+                interpolator = PathInterpolator(0.2f, 0.8f, 0.2f, 1f)
+                addUpdateListener {
+                    appear = it.animatedValue as Float
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        fun playDisappear(onEnd: () -> Unit) {
+            animator?.cancel()
+            val from = appear
+            animator = ValueAnimator.ofFloat(from, 0f).apply {
+                duration = MINI_OUT_MS
+                addUpdateListener {
+                    appear = it.animatedValue as Float
+                    invalidate()
+                }
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) = onEnd()
+                })
+                start()
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            animator?.cancel()
+            animator = null
+            super.onDetachedFromWindow()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            val p = appear.coerceIn(0f, 1f)
+            if (p <= 0.01f) return
+            val cfg = store.current
+            val half = min(width, height) / 2f
+            val scale = 0.74f + 0.26f * p
+            canvas.saveLayerAlpha(0f, 0f, width.toFloat(), height.toFloat(), (255 * p).toInt())
+            canvas.scale(scale, scale, half, half)
+            val r = half - 1.6f * density
+            fill.color = 0x38000000
+            canvas.drawCircle(half, half + 2f * density, r, fill)
+            fill.color = cfg.panelColor
+            canvas.drawCircle(half, half, r, fill)
+            ring.strokeWidth = 1.4f * density
+            ring.color = if (pressed) cfg.accentColor else (0x33 shl 24) or (cfg.iconColor and 0x00FFFFFF)
+            canvas.drawCircle(half, half, r - 0.9f * density, ring)
+            val g = min(width, height) * 0.46f
+            Glyphs.draw(canvas, glyphPaint, action, half - g / 2f, half - g / 2f, g, cfg.iconColor)
+            canvas.restore()
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pressed = SystemClock.uptimeMillis() >= armedAt
+                    invalidate()
+                    return true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val inside = event.x >= 0f && event.y >= 0f &&
+                        event.x <= width.toFloat() && event.y <= height.toFloat()
+                    if (pressed && !inside) {
+                        pressed = false
+                        invalidate()
+                    }
+                    return true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    val fire = pressed && SystemClock.uptimeMillis() >= armedAt
+                    pressed = false
+                    invalidate()
+                    if (fire) {
+                        val id = action
+                        hideMiniButton()
+                        performTapAction(id)
+                    }
+                    return true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    pressed = false
+                    invalidate()
                     return true
                 }
             }
@@ -827,13 +1074,54 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
     }
 
     override fun onBallTap() {
-        when (val action = store.current.singleTap) {
+        val action = store.current.singleTap
+        if (action == ActionId.NONE) return
+        // 小按钮还挂着：这一下就是"把它收回去"，不执行动作（这一下点击已经记过了）
+        if (miniView != null) {
+            hideMiniButton()
+            return
+        }
+        // 默认行为：第一下只弹小按钮，点它才执行。关掉这个开关就退回老样子（点了就执行）
+        if (store.current.tapShowsMiniButton) {
+            showMiniButton(action)
+            return
+        }
+        performTapAction(action)
+    }
+
+    /** 单击真正要干的事（旧 onBallTap 的 when 分支，原样搬过来） */
+    private fun performTapAction(action: ActionId) {
+        when (action) {
             ActionId.NONE -> Unit
             ActionId.OPEN_MENU -> expand(PanelKind.ACTIONS)
             ActionId.FAVORITES_PANEL -> expand(PanelKind.FAVORITES)
             else -> runAction(action)
         }
     }
+
+    private fun swipeActionOf(dir: SwipeDir): ActionId = when (dir) {
+        SwipeDir.UP -> store.current.swipeUp
+        SwipeDir.DOWN -> store.current.swipeDown
+        SwipeDir.LEFT -> store.current.swipeLeft
+        SwipeDir.RIGHT -> store.current.swipeRight
+    }
+
+    override fun swipeBound(dir: SwipeDir): Boolean = swipeActionOf(dir) != ActionId.NONE
+
+    override fun onBallSwipe(dir: SwipeDir) {
+        val action = swipeActionOf(dir)
+        if (action == ActionId.NONE) return
+        runAction(action)
+    }
+
+    /** 这一拖其实是滑动动作：球回到按下时的位置，不吸附、不写配置 */
+    override fun onBallDragAbort(startX: Float, startY: Float) {
+        snapAnimator?.cancel()
+        ballCenter.set(startX, startY)
+        applyLayout()
+    }
+
+    override fun onBallDragStart() = hideMiniButton()
 
     override fun onBallDoubleTap() = runAction(store.current.doubleTap)
 
@@ -1047,6 +1335,10 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         override fun config(): Config = store.current
         override fun onBallDrag(centerX: Float, centerY: Float) = Unit
         override fun onBallDragEnd() = Unit
+        override fun onBallDragAbort(startX: Float, startY: Float) = Unit
+        override fun onBallDragStart() = Unit
+        override fun swipeBound(dir: SwipeDir): Boolean = false
+        override fun onBallSwipe(dir: SwipeDir) = Unit
         override fun onBallTouchDown() = Unit
         override fun onIdleHalfHide() = Unit
         override fun onBallTap() = Unit
@@ -1124,18 +1416,23 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
             WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
 
         /**
-         * 面板入场：**窗口级不做 alpha/scale 动画**（第一帧就是 100% 的不透明面板），
-         * 只有格子的图标依次淡入，时长取这里（跟设置里的「动画时长」走）。
+         * 开合时长区间（毫秒）。**窗口级永远不做 alpha/scale 动画**，只有 canvas 里的 morph，
+         * 时长跟设置里的「动画时长」联动：弹出 ×1.1、收起 ×0.8，再各自夹进下面这个区间。
+         * 下限是为了"看得出动画"（低于 150ms 只有三四帧，就是闪），上限是为了别拖沓。
          */
-        private const val CELLS_IN_MIN = 110
-        private const val CELLS_IN_MAX = 200
-
-        /** 收起比弹出短一点，但**不能短到看不出动画**：140ms 且曲线后置时只有 3~4 帧，像直接闪掉 */
-        private const val CLOSE_MS = 200L
-        private val CLOSE_INTERPOLATOR: android.animation.TimeInterpolator =
-            PathInterpolator(0.25f, 0.6f, 0.3f, 1f)
+        private const val OPEN_MIN = 150L
+        private const val OPEN_MAX = 320L
+        private const val CLOSE_MIN = 120L
+        private const val CLOSE_MAX = 240L
 
         /** 遮罩刚铺上的这段时间内，按下不算"点空白"（挡掉把面板点出来的那一笔被补派过来） */
         private const val SCRIM_GUARD_MS = 120L
+
+        /** 小快捷按钮自己消失（点球或点它都会立刻收） */
+        private const val MINI_SHOW_MS = 2600L
+        private const val MINI_IN_MS = 140L
+        private const val MINI_OUT_MS = 90L
+        /** 刚出现这段时间里不认按下 */
+        private const val MINI_ARM_MS = 90L
     }
 }

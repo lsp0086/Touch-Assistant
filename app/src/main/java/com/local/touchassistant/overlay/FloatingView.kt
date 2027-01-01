@@ -20,6 +20,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.animation.Interpolator
 import android.view.animation.PathInterpolator
 import com.local.touchassistant.action.ActionId
 import com.local.touchassistant.action.Glyphs
@@ -29,7 +30,10 @@ import com.local.touchassistant.core.PanelKind
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * 唯一的绘制与手势层：收起时是一个球，展开时是同一块画布长成的九宫格。
@@ -50,11 +54,20 @@ class FloatingView(
         fun config(): Config
         fun onBallDrag(centerX: Float, centerY: Float)
         fun onBallDragEnd()
+        /**
+         * 这次拖动其实是"滑动动作"：把球放回按下时的位置（不吸附、不写配置），
+         * 然后由宿主执行该方向的滑动动作。
+         */
+        fun onBallDragAbort(startX: Float, startY: Float)
+        fun onBallDragStart()
         fun onBallTouchDown()
         fun onIdleHalfHide()
         fun onBallTap()
         fun onBallDoubleTap()
         fun onBallLongPress()
+        /** 这个方向是否绑了动作（没绑就不抢拖动，照旧拖球） */
+        fun swipeBound(dir: SwipeDir): Boolean
+        fun onBallSwipe(dir: SwipeDir)
         fun onCellTap(panel: PanelKind, index: Int)
         fun onEmptyTap()
         fun onDismiss()
@@ -103,6 +116,11 @@ class FloatingView(
      * 收起时由宿主把它从 1 跑到 0 —— 缩放在自己的 canvas 里做，窗口属性全程不动。
      */
     private var panelMorph = 1f
+    /**
+     * morph 的缩放锚点：true = 球心（收起时"缩进球里"），false = 面板自己的中心（弹出时
+     * 只在原地轻微放大）。两个方向用不同锚点/不同起始比例，才不会被读成"缩一半又放大"。
+     */
+    private var morphFromBall = true
     private var appearAnimator: ValueAnimator? = null
     /**
      * 入场保护截止时间：面板刚弹出来这一小会儿不认格子点击。
@@ -163,6 +181,8 @@ class FloatingView(
     private val dragWatchdog = Runnable { if (dragging) endDrag() }
     private var downRawX = 0f
     private var downRawY = 0f
+    /** 按下时刻：滑动必须"快"，慢拖还是拖球 */
+    private var downAt = 0L
     private var ballStartX = 0f
     private var ballStartY = 0f
     private var pendingTap: Runnable? = null
@@ -197,6 +217,13 @@ class FloatingView(
         invalidate()
     }
 
+    /** 弹出/收起用不同的缩放锚点（见 [morphFromBall]） */
+    fun setMorphPivotAtBall(atBall: Boolean) {
+        if (morphFromBall == atBall) return
+        morphFromBall = atBall
+        invalidate()
+    }
+
     /** 收起动画用的：1 = 完整面板，0 = 已合拢（画在 canvas 里，不动窗口属性） */
     fun setPanelMorph(m: Float) {
         val v = m.coerceIn(0f, 1f)
@@ -211,24 +238,47 @@ class FloatingView(
      */
     fun animateCellsIn(durationMs: Long = 240) {
         if (!panelOnly) return
+        animatePanelIn(durationMs, PathInterpolator(0.2f, 0.72f, 0.2f, 1f))
+    }
+
+    /**
+     * 面板入场：**一条进度**同时驱动"整体从球心长出来（panelMorph 0→1）"和"格子依次亮起"。
+     * 以前是面板一出现就 100%、只有格子在淡入，读起来就是"啪一下弹出个满尺寸的板子"。
+     *
+     * 入场一开始 panelMorph 是 0（44% 大小、全透明），所以窗口 add 进来的第一帧什么都看不见，
+     * 不可能闪出"半透明中间态"；随后按给定曲线长到 100%。格子留到进度 35% 之后才开始亮，
+     * 这样"板子先成形、图标再落位"，层次是开源悬浮面板那种感觉。
+     */
+    fun animatePanelIn(durationMs: Long, interpolator: Interpolator) {
+        if (!panelOnly) return
         appearAnimator?.cancel()
-        inputArmedAt = SystemClock.uptimeMillis() + INPUT_GUARD_MS
+        appearAnimator = null
+        // 展开过程中不接受格子点击：不然连点第二下会落在面板中心（= 收起）
+        inputArmedAt = SystemClock.uptimeMillis() + durationMs + INPUT_GUARD_MS
+        swapPulse = 1f
         if (durationMs <= 0L) {
+            panelMorph = 1f
             cellAppear = 1f
+            inputArmedAt = SystemClock.uptimeMillis() + INPUT_GUARD_MS
             invalidate()
             return
         }
+        panelMorph = 0f
         cellAppear = 0f
-        swapPulse = 1f
         val anim = ValueAnimator.ofFloat(0f, 1f)
         anim.duration = durationMs
-        anim.interpolator = PathInterpolator(0.2f, 0.72f, 0.2f, 1f)
-        anim.addUpdateListener {
-            cellAppear = it.animatedValue as Float
-            invalidate()
-        }
+        anim.interpolator = interpolator
+        anim.addUpdateListener { setPanelOpenProgress(it.animatedValue as Float) }
         appearAnimator = anim
         anim.start()
+    }
+
+    /** 入场进度：panelMorph 直接跟随，格子延后到 35% 才开始（0→1 映射到后 65%） */
+    private fun setPanelOpenProgress(t: Float) {
+        val v = t.coerceIn(0f, 1f)
+        panelMorph = v
+        cellAppear = ((v - 0.35f) / 0.65f).coerceIn(0f, 1f)
+        invalidate()
     }
 
     fun open(kind: PanelKind) {
@@ -351,10 +401,22 @@ class FloatingView(
         val morph = if (panelOnly) panelMorph.coerceIn(0f, 1f) else 1f
         val morphing = morph < 0.999f
         if (morphing) {
-            val layer = (morph * 255f).toInt().coerceIn(0, 255)
+            // 透明度走 sqrt(morph)：进度到 25% 就已经 50% 不透明、50% 时 71%，
+            // 肉眼看是"一块完整的板子快速实化"，而不是"半透明的一层在闪"
+            // （线性 alpha 在低进度段太虚，正是之前被读成"闪"的原因）。
+            val layer = (sqrt(morph) * 255f).toInt().coerceIn(0, 255)
             canvas.saveLayerAlpha(null, layer)
-            val s = PANEL_CLOSE_MIN + (1f - PANEL_CLOSE_MIN) * morph
-            canvas.scale(s, s, ballCenter.x, ballCenter.y)
+            // 弹出：从面板自己的中心放大，而且只从 86% 起（Material 弹层那种轻微 pop），
+            // 绝不从"小面板"一路长成大面板 —— 那正是上一版被读成"缩一半又放大"的东西。
+            // 收起：朝球心缩到 42%，读作"收进球里"。
+            val start = if (morphFromBall) PANEL_CLOSE_MIN else PANEL_OPEN_MIN
+            val s = start + (1f - start) * morph
+            if (morphFromBall) {
+                canvas.scale(s, s, ballCenter.x, ballCenter.y)
+            } else {
+                val pr = panelRect()
+                canvas.scale(s, s, pr.centerX(), pr.centerY())
+            }
         }
         val cfg = host.config()
         val ball = ballSize()
@@ -602,6 +664,7 @@ class FloatingView(
                 ignoreGesture = false
                 downRawX = event.rawX
                 downRawY = event.rawY
+                downAt = SystemClock.uptimeMillis()
                 ballStartX = ballCenter.x
                 ballStartY = ballCenter.y
                 // 贴边半隐的球只露一半，窗口却还是整颗那么宽：落在球外的按下直接忽略，
@@ -645,6 +708,7 @@ class FloatingView(
                     if (moved > slop) {
                         dragging = true
                         setPhase(Phase.Dragging)
+                        host.onBallDragStart()
                     }
                 }
                 if (dragging) {
@@ -662,6 +726,7 @@ class FloatingView(
                     return true
                 }
                 if (dragging) {
+                    if (trySwipe(event.rawX, event.rawY)) return true
                     endDrag()
                     return true
                 }
@@ -719,6 +784,38 @@ class FloatingView(
         setPhase(Phase.Collapsed)
         host.onBallDragEnd()
         restartIdleTimer()
+    }
+
+    /**
+     * 松手时判一次滑动：必须是"又快又直"的一划（距离 > 球径 1.15 倍、耗时 < 450ms、主轴占优），
+     * 而且那个方向确实绑了动作。判成滑动就把球放回原地（不吸附、不写配置）再执行动作。
+     * 没绑的方向、慢拖、斜拖都照旧走拖动收尾，所以不改老习惯。
+     */
+    private fun trySwipe(upX: Float, upY: Float): Boolean {
+        val dx = upX - downRawX
+        val dy = upY - downRawY
+        val ax = abs(dx)
+        val ay = abs(dy)
+        val dist = hypot(dx, dy)
+        if (dist < dp(host.config().ballSizeDp) * 1.15f) return false
+        if (SystemClock.uptimeMillis() - downAt > SWIPE_MAX_MS) return false
+        val minor = min(ax, ay)
+        val major = max(ax, ay)
+        if (minor > 0f && major / minor < 1.35f) return false
+        val dir = when {
+            ax >= ay -> if (dx > 0f) SwipeDir.RIGHT else SwipeDir.LEFT
+            else -> if (dy > 0f) SwipeDir.DOWN else SwipeDir.UP
+        }
+        if (!host.swipeBound(dir)) return false
+        handler.removeCallbacks(dragWatchdog)
+        dragging = false
+        dragEndedAt = SystemClock.uptimeMillis()
+        if (phase.isOpenish) host.onDragAbortPanel()
+        setPhase(Phase.Collapsed)
+        host.onBallDragAbort(ballStartX, ballStartY)
+        host.onBallSwipe(dir)
+        restartIdleTimer()
+        return true
     }
 
     /** 面板是否已过入场保护期（过了才认点击） */
@@ -797,6 +894,8 @@ class FloatingView(
     }
 
     private companion object {
+        /** 滑动必须在按下后这么快松手（慢拖=拖球，不算滑动） */
+        private const val SWIPE_MAX_MS = 450L
         /** 面板弹出后的入场保护窗口：这段时间内的点击不算格子/空白 */
         const val INPUT_GUARD_MS = 180L
 
@@ -805,5 +904,7 @@ class FloatingView(
          * 缩放和淡出都画在自己的 canvas 里，窗口级 alpha/scale 恒为 1。
          */
         const val PANEL_CLOSE_MIN = 0.42f
+        /** 弹出时的起始比例：只放大 14%，是"轻微 pop"而不是"从小长到大" */
+        const val PANEL_OPEN_MIN = 0.86f
     }
 }

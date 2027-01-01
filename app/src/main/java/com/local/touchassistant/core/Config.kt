@@ -10,6 +10,21 @@ enum class PanelKind { ACTIONS, FAVORITES }
 enum class ScreenshotMode { SHARE, SAVE }
 
 /**
+ * 面板开合走哪条缓动曲线。开源项目里最常见的四种，默认第一种（Material 3 的强调曲线：
+ * 弹出用"减速"、收起用"加速"，两头都不生硬）：
+ *  - STANDARD：弹出 cubic-bezier(0.05,0.7,0.1,1)、收起 (0.3,0,0.8,0.15)，Material 官方推荐；
+ *  - LINEAR：匀速，机械但可预期，调参时最好判断；
+ *  - EASE_IN_OUT：慢入慢出（(0.42,0,0.58,1)），最"温和"的一种；
+ *  - DECELERATE：快入慢停（(0,0,0.2,1)），一出现就有速度、慢慢停住，iOS 弹层那种手感。
+ */
+enum class PanelAnimCurve(val label: String) {
+    STANDARD("标准 · Material 强调"),
+    LINEAR("线性 · 匀速"),
+    EASE_IN_OUT("慢入慢出"),
+    DECELERATE("快入慢停"),
+}
+
+/**
  * 全部可配置项的唯一数据源。不可变对象，改配置走 [Config.copy]，避免原版那种 40 多个 static 字段
  * 到处手工同步的问题。
  */
@@ -34,9 +49,22 @@ data class Config(
     val iconColor: Int = 0xFFFFFFFF.toInt(),
     val accentColor: Int = 0xFF4C8DFF.toInt(),
     val animMs: Int = 240,
+    /** 开合动画曲线（见 [PanelAnimCurve]） */
+    val panelAnimCurve: PanelAnimCurve = PanelAnimCurve.STANDARD,
     val singleTap: ActionId = ActionId.OPEN_MENU,
+    /**
+     * 单击先只弹一个小按钮（画的就是 [singleTap] 的动作图标），再点这个小按钮才真正执行 ——
+     * 默认开。目的是让"误触一下球"不会直接把面板顶出来；关掉就退回幂等的一次点击直接执行。
+     * 小按钮出现期间点击仍然照常记入双击/长按判定。
+     */
+    val tapShowsMiniButton: Boolean = true,
     val doubleTap: ActionId = ActionId.NONE,
     val longPress: ActionId = ActionId.NONE,
+    /** 四个方向的滑动（默认都不绑；绑了就是"快速滑一下触发动作，球回原位不吸附"） */
+    val swipeUp: ActionId = ActionId.NONE,
+    val swipeDown: ActionId = ActionId.NONE,
+    val swipeLeft: ActionId = ActionId.NONE,
+    val swipeRight: ActionId = ActionId.NONE,
     val menu: List<ActionId> = DEFAULT_MENU,
     /** 9 个收藏位，存包名；下标 4 保留给"返回"，不参与收藏 */
     val favorites: List<String> = List(9) { "" },
@@ -125,9 +153,15 @@ data class Config(
         put("iconColor", iconColor)
         put("accentColor", accentColor)
         put("animMs", animMs)
+        put("panelAnimCurve", panelAnimCurve.name)
         put("singleTap", singleTap.name)
+        put("tapShowsMiniButton", tapShowsMiniButton)
         put("doubleTap", doubleTap.name)
         put("longPress", longPress.name)
+        put("swipeUp", swipeUp.name)
+        put("swipeDown", swipeDown.name)
+        put("swipeLeft", swipeLeft.name)
+        put("swipeRight", swipeRight.name)
         put("menu", JSONArray(menu.map { it.name }))
         put("favorites", JSONArray(favorites))
         put("collapseBeforeAction", collapseBeforeAction)
@@ -180,9 +214,17 @@ data class Config(
                 iconColor = o.optInt("iconColor", 0xFFFFFFFF.toInt()),
                 accentColor = o.optInt("accentColor", 0xFF4C8DFF.toInt()),
                 animMs = o.optInt("animMs", 240),
+                panelAnimCurve = runCatching {
+                    PanelAnimCurve.valueOf(o.optString("panelAnimCurve", "STANDARD"))
+                }.getOrDefault(PanelAnimCurve.STANDARD),
                 singleTap = action("singleTap", ActionId.OPEN_MENU),
+                tapShowsMiniButton = o.optBoolean("tapShowsMiniButton", true),
                 doubleTap = action("doubleTap", ActionId.NONE),
                 longPress = action("longPress", ActionId.NONE),
+                swipeUp = action("swipeUp", ActionId.NONE),
+                swipeDown = action("swipeDown", ActionId.NONE),
+                swipeLeft = action("swipeLeft", ActionId.NONE),
+                swipeRight = action("swipeRight", ActionId.NONE),
                 menu = if (menuNames.isEmpty()) DEFAULT_MENU else menuNames.map {
                     runCatching { ActionId.valueOf(it) }.getOrDefault(ActionId.NONE)
                 },

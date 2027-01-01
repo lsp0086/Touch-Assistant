@@ -35,6 +35,24 @@ object Pickers {
             .show()
     }
 
+    /** 通用单选列表：文案 + 下标，设置页里那些小枚举都用它 */
+    fun choice(
+        context: Context,
+        title: String,
+        labels: List<String>,
+        currentIndex: Int,
+        onPick: (Int) -> Unit
+    ) {
+        AlertDialog.Builder(context)
+            .setTitle(title)
+            .setSingleChoiceItems(labels.toTypedArray(), currentIndex.coerceIn(0, labels.size - 1)) { dialog, which ->
+                onPick(which)
+                dialog.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
     fun app(context: Context, current: String?, onPick: (String?) -> Unit) {
         val apps = loadApps(context)
         val labels = ArrayList<String>()

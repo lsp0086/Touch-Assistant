@@ -26,6 +26,7 @@ import com.local.touchassistant.KeepAliveService
 import com.local.touchassistant.LauncherIcon
 import com.local.touchassistant.core.Config
 import com.local.touchassistant.core.ConfigStore
+import com.local.touchassistant.core.PanelAnimCurve
 import com.local.touchassistant.core.ScreenshotMode
 import com.local.touchassistant.core.ShizukuBridge
 import com.local.touchassistant.overlay.BallGlyph
@@ -145,6 +146,32 @@ class SettingsActivity : AppCompatActivity() {
                     applyPick({ "长按已设为「${store.current.longPress.title}」" }) { it.copy(longPress = id) }
                 }
             }
+            switchRow(
+                "单击先弹小按钮",
+                sub = "第一下只在球旁边弹出一个小快捷按钮，点它才展开面板；这一下照样计入单击/双击/长按",
+                get = { store.current.tapShowsMiniButton },
+                set = { v -> store.update { it.copy(tapShowsMiniButton = v) } }
+            )
+            clickRow("上滑", { store.current.swipeUp.title }) {
+                Pickers.action(this@SettingsActivity, store.current.swipeUp) { id ->
+                    applyPick({ "上滑已设为「${store.current.swipeUp.title}」" }) { it.copy(swipeUp = id) }
+                }
+            }
+            clickRow("下滑", { store.current.swipeDown.title }) {
+                Pickers.action(this@SettingsActivity, store.current.swipeDown) { id ->
+                    applyPick({ "下滑已设为「${store.current.swipeDown.title}」" }) { it.copy(swipeDown = id) }
+                }
+            }
+            clickRow("左滑", { store.current.swipeLeft.title }) {
+                Pickers.action(this@SettingsActivity, store.current.swipeLeft) { id ->
+                    applyPick({ "左滑已设为「${store.current.swipeLeft.title}」" }) { it.copy(swipeLeft = id) }
+                }
+            }
+            clickRow("右滑", { store.current.swipeRight.title }) {
+                Pickers.action(this@SettingsActivity, store.current.swipeRight) { id ->
+                    applyPick({ "右滑已设为「${store.current.swipeRight.title}」" }) { it.copy(swipeRight = id) }
+                }
+            }
             seekRow("球的大小", 36, 72, 2, " dp", get = { store.current.ballSizeDp }) { v ->
                 store.update { it.copy(ballSizeDp = v) }
             }
@@ -153,6 +180,18 @@ class SettingsActivity : AppCompatActivity() {
         addCard("菜单", "菜单") {
             seekRow("面板大小", 140, 300, 10, " dp", get = { store.current.panelSizeDp }) { v ->
                 store.update { it.copy(panelSizeDp = v) }
+            }
+            clickRow("开合动画曲线", { store.current.panelAnimCurve.label }) {
+                val curves = PanelAnimCurve.entries
+                Pickers.choice(
+                    this@SettingsActivity,
+                    "开合动画曲线",
+                    curves.map { it.label },
+                    curves.indexOf(store.current.panelAnimCurve)
+                ) { which ->
+                    val picked = curves[which]
+                    applyPick({ "开合曲线已设为「${picked.label}」" }) { it.copy(panelAnimCurve = picked) }
+                }
             }
             for (i in 0 until 9) {
                 if (i == 4) {
