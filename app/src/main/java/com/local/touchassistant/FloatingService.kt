@@ -34,6 +34,8 @@ class FloatingService : AccessibilityService() {
     private var scope: CoroutineScope? = null
     private var lastConfig: Config? = null
     private var lastHideEval = 0L
+    /** 上一次算出来的"是否全屏"，用来识别"这次是新进全屏" */
+    private var lastFullscreen = false
     /** 系统截图/长截图监听（可选，默认关） */
     private var shotWatcher: ScreenshotWatcher? = null
     /** 只记包名，不读任何界面内容 */
@@ -161,10 +163,15 @@ class FloatingService : AccessibilityService() {
         ) {
             return
         }
-        e.packageName?.toString()?.let {
-            if (it != packageName) {
-                if (it != foregroundPackage) manualOverride = false
-                foregroundPackage = it
+        // 只有"换了界面/换了应用"才更新前台包名。TYPE_WINDOWS_CHANGED 里带的是**刚加进来的那个窗口**
+        // 的包名（输入法、搜索浮层、系统对话框、游戏的悬浮广告都会来一发），拿它当"前台"会让
+        // 隐藏判定在 hide/show 之间来回抖 —— 球刚藏起来就被放回去，看着就是"隐藏没生效"。
+        if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            e.packageName?.toString()?.let {
+                if (it != packageName) {
+                    if (it != foregroundPackage) manualOverride = false
+                    foregroundPackage = it
+                }
             }
         }
         val cfg = lastConfig ?: return
@@ -187,19 +194,39 @@ class FloatingService : AccessibilityService() {
         if (now - lastHideEval < 350) return
         lastHideEval = now
 
-        if (manualOverride) return
         val fg = foregroundPackage ?: runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
         val inList = fg != null && fg != packageName && cfg.hideInApps.contains(fg)
         val fullscreen = cfg.autoHideFullscreen && !hasSystemBars()
+        // 「手动唤出」只保证"当前这个界面里别再自动消失"。可一旦这次是真的**新进入**全屏
+        // （系统栏从有到无），说明场景变了，手动唤出的豁免必须作废 —— 否则用户在游戏里用音量键
+        // 叫出过一次球，之后整局游戏都不会再自动隐藏，看起来就是"全屏隐藏坏了"。
+        if (fullscreen && !lastFullscreen) manualOverride = false
+        lastFullscreen = fullscreen
+        // 留着这一行：真机上"全屏没隐藏"只能靠它判断是判定没触发还是判定为 false
+        android.util.Log.d("TAHIDE", "fg=$fg inList=$inList fullscreen=$fullscreen hidden=${h.isHidden()}")
+        if (manualOverride) return
         h.setAutoHidden(inList || fullscreen)
         main.removeCallbacks(recheck)
         main.postDelayed(recheck, 1400)
     }
 
-    /** 状态栏/导航栏还都在 → 不是全屏 */
+    /**
+     * 状态栏/导航栏还都在 → 不是全屏。
+     *
+     * 不能只看"`windows` 里有没有 TYPE_SYSTEM"：进入全屏后，这个系统窗口在很多 ROM 上仍然留在列表里，
+     * 只是高度变 0 —— 老写法于是永远判成"有系统栏"，全屏自动隐藏怎么都不触发。
+     * 这里改成**只有真占着高度（> 1dp）才算系统栏**。
+     */
     private fun hasSystemBars(): Boolean = runCatching {
-        windows.any { it.type == AccessibilityWindowInfo.TYPE_SYSTEM }
+        val minH = resources.displayMetrics.density.coerceAtLeast(1f)
+        val r = android.graphics.Rect()
+        windows.any { w ->
+            if (w.type != AccessibilityWindowInfo.TYPE_SYSTEM) return@any false
+            w.getBoundsInScreen(r)
+            r.height() > minH
+        }
     }.getOrDefault(true)
+
 
     /** 音量键双击唤出：手势导航时边缘滑动会被系统返回手势吃掉，这条路径不依赖任何屏幕边缘 */
     private var lastVolumeDownAt = 0L

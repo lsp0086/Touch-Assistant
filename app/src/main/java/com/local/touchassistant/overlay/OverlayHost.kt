@@ -255,6 +255,10 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
      */
     private var tempHidden = false
     private val uiHandler = Handler(Looper.getMainLooper())
+    /** 「自动隐藏」恢复显示前的确认时长：前台包名抖动（输入法/搜索浮层）在这段时间内会被纠正回来 */
+    private val AUTO_SHOW_CONFIRM_MS = 900L
+    /** 挂着等确认的"自动隐藏恢复"任务（避开窗口事件里临时包名抖动） */
+    private var autoShow: Runnable? = null
     private val tempRestore = Runnable {
         if (tempHidden) {
             tempHidden = false
@@ -280,14 +284,32 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         uiHandler.postDelayed(tempRestore, durationMs.coerceIn(1500L, 60_000L))
     }
 
-    /** 服务侧的自动隐藏判断：全屏 / 名单里的应用 */
+    /**
+     * 服务侧的自动隐藏判断：全屏 / 名单里的应用。
+     *
+     * 恢复显示必须**拖一小会儿再确认**：无障碍事件里"换窗口"的包名经常是输入法、搜索浮层、
+     * 系统对话框这种临时窗，前台包名会瞬间被它们顶掉一次。原来这里一收到"不用隐藏"就立刻
+     * showBall，于是球刚藏起来就又被放回来 —— 表现就是"点了隐藏/进了全屏，球闪一下还在"。
+     */
     fun setAutoHidden(shouldHide: Boolean) {
         if (shouldHide) {
+            cancelAutoShow()
             if (!hidden) hideBall(auto = true)
         } else if (hidden && hiddenByAuto) {
             // 只回收自动隐藏，用户手动隐藏的不动
-            showBall()
+            if (autoShow != null) return
+            val r = Runnable {
+                autoShow = null
+                if (hidden && hiddenByAuto) showBall()
+            }
+            autoShow = r
+            uiHandler.postDelayed(r, AUTO_SHOW_CONFIRM_MS)
         }
+    }
+
+    private fun cancelAutoShow() {
+        autoShow?.let { uiHandler.removeCallbacks(it) }
+        autoShow = null
     }
 
     // ---------------- 窗口布局 ----------------

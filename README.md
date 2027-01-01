@@ -657,6 +657,36 @@ SVG 走 androidsvg `renderToPicture(320,320)` 再 `canvas.drawPicture`；位图�
 | 闲置半透明 + 按钮态互斥（1.17） | `dimWhenIdle=1, halfHideDelayMs=1200` 时：闲置 → 球半透明；点一下 → 球立刻恢复不透明且按钮浮出（0.6s 截图，球不灰）；2.6s 按钮收回后球仍不透明；再过 1.2s 才重新半透明 —— 闲置逻辑没被按钮态永久顶掉 |
 | 贴边半隐时点球（1.17） | `ballX=1.0` 半隐 → 点在露出的半颗上：球立刻弹回整颗、按钮完整浮在屏幕内（有一半落到屏幕外就不对了）；3.6s 后按钮收回、球回到贴边半隐 + 半透明 |
 
+### 3.28 1.18：全屏 / 名单自动隐藏真的能藏住了
+
+现象："进游戏全屏了球还在""勾了名单里的应用，球藏一下就又回来"。查下来是四个叠加的坑，全在"判定不可靠 + 恢复太急"上：
+
+1. **收不到"进全屏"的事件**：`accessibility_service.xml` 只订阅了 `typeWindowStateChanged`，
+   而代码里处理全屏的 `TYPE_WINDOWS_CHANGED` 分支因此永远不会被调用 → 订阅补成
+   `typeWindowStateChanged|typeWindowsChanged`。
+2. **系统栏判定不看高度**：`hasSystemBars()` 原来只问"窗口列表里有没有 `TYPE_SYSTEM` 窗口"，
+   可很多 ROM 连全屏时都会留一个 0 高的系统窗 → 永远判成"有系统栏"，永不判全屏。
+   改成"`TYPE_SYSTEM` 窗口高度 > 1dp 才算系统栏"。
+3. **恢复显示太急（这才是名单也藏不住的主因）**：`setAutoHidden(false)` 原来一收到"不用隐藏"
+   就立刻 `showBall()`，而窗口事件里的包名经常被输入法、搜索浮层、系统对话框顶掉一次
+   （模拟器实测：`fg=…nexuslauncher inList=true → hidden=true`，紧接着一条
+   `fg=…googlequicksearchbox inList=false → hidden=false`，球当场被放回来）。
+   现在恢复要**等 900ms 确认**（`AUTO_SHOW_CONFIRM_MS`）才显示，期间又判定要隐藏就作废；
+   并且**前台包名只认 `TYPE_WINDOW_STATE_CHANGED`**（真正换界面/换应用），
+   不再被 `TYPE_WINDOWS_CHANGED` 里"刚加进来的那个临时窗口"带跑。
+4. **手动唤出豁免一挂就是一整局**：`manualOverride` 原来只在"前台应用变了"时清，
+   现在进全屏那一刻（`fullscreen && !lastFullscreen`）也清，避免"手动叫出一次之后整局都不隐藏"。
+
+不改任何显隐动画，只动判定与时机；`autoHideFullscreen` 与 `hideInApps` 的语义没变。
+
+**验证**（API 33 模拟器，`v1.18-20270102-0118`，`logcat -s TAHIDE:V`，`hideInApps=[launcher]`）：
+
+| 项目 | 结果 |
+|---|---|
+| 回桌面（名单内）藏球 | `inList=true` → `hidden=true`，此后连续 5 次判定（含搜索浮层事件）**一直 `hidden=true`**，球没再被放回来 |
+| 切到名单外的应用（设置） | `inList=false` → 900ms 确认后 `hidden=false`，球正常出现 |
+| 普通界面不误判全屏 | 全程 `fullscreen=false`（状态栏 136px 高度被识别到） |
+
 ## 4. 已知限制 / 后续可做
 
 1. ~~单窗口方案下窗口尺寸一定会变~~ —— 1.9 已改成「球窗恒定 + 面板独立窗口」，尺寸再也不会变；1.11 又在面板开着时加了一层整屏透明遮罩吃触摸。现在的代价是面板开合要多 add/remove 两个窗口（遮罩 + 面板），实测开合无黑帧、无残留。
@@ -673,7 +703,7 @@ SVG 走 androidsvg `renderToPicture(320,320)` 再 `canvas.drawPicture`；位图�
 11. **常驻通知是「最低重要性」，不是静默豁免**：部分 ROM 会把这类通知折叠，掉线时以通知文案/日志为准。
 12. **「自启」不等于「无障碍自动开」**：只有 Shizuku 就绪时才能写回 `enabled_accessibility_services`；没有 Shizuku 时开机只会拉起守护并发「已掉线」通知，仍需手动去设置里点一下。
 13. **隐藏桌面图标后只能靠外部入口回来**：常驻通知（点按进设置）是唯一入口；如果连通知都被关了，需要 `adb shell pm enable com.local.touchassistant/.ui.Launcher` 或重装。
-14. **全屏检测用的是"系统栏窗口是否还在"**：极少数自绘状态栏的 ROM 可能误判，名单（`hideInApps`）是最可靠的方式。
+14. **全屏检测用的是"系统栏窗口高度是否 > 0"**（1.18 起）：连状态栏都自己画、又不动系统窗的 ROM 仍可能误判；名单（`hideInApps`）是最可靠的方式。
 
 ---
 
