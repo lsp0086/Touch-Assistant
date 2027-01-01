@@ -11,8 +11,8 @@ android {
         applicationId = "com.local.touchassistant"
         minSdk = 31
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.14"
+        versionCode = 18
+        versionName = "1.16"
     }
 
     /**

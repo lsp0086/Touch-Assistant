@@ -12,7 +12,6 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.Rect
@@ -176,6 +175,7 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
 
     /** 配置变化或旋转后调用 */
     fun refresh() {
+        hideButtonState()
         info = ScreenGeometry.current(service)
         val cfg = store.current
         val ball = dp(cfg.ballSizeDp)
@@ -212,6 +212,7 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
             return
         }
         val v = view ?: return
+        hideButtonState()
         removePanel()
         setBallShown(true)
         hidden = true
@@ -556,212 +557,26 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         }
     }
 
-    // ---------------- 单击先弹的小快捷按钮 ----------------
+    // ---------------- 单击第一下：球化成按钮 ----------------
 
     /**
-     * 收起态单击的第一下**只弹这个圆按钮**（画的是 `singleTap` 那个动作的图标），点它才真正执行。
-     * 目的就是让"手指滑过碰了一下球"不会直接把九宫格顶出来；这一下点击本身已经照常计入
-     * 单击/双击/长按判定（判断在 FloatingView 里，跟这个按钮无关）。
-     *
-     * 它是又一个 overlay 窗口，尺寸恒等于按钮本身（和球窗一样小），除了按钮那一小块，
-     * 别处的触摸全部穿透；窗口 alpha 恒为 1，入场缩放只在它自己的 canvas 里画（跟面板一个道理）。
-     * 位置贴在球靠屏幕内侧的那一侧，越界就翻到另一侧，再越界就夹进可用区。
+     * 收起态单击第一下**只把球本身化成按钮**（同一个窗口、同一个位置，不另开窗口），
+     * 按钮上画的就是 `singleTap` 那个动作的图标；再点这个按钮才真正执行。
+     * 化形动画跟面板弹出共用同一条曲线/时长，所以"第一下按钮浮出、第二下面板弹出"是一套动作。
      */
-    private var miniView: MiniButtonView? = null
-    private var miniParams: WindowManager.LayoutParams? = null
-    private val miniHide = Runnable { hideMiniButton(fade = true) }
+    private val buttonRevert = Runnable { view?.hideButtonState() }
 
-    private fun miniSize(): Float = max(dp(40), dp(store.current.ballSizeDp) * 0.92f)
-
-    private fun miniFlags(cfg: Config): Int =
-        baseFlags(cfg) and (WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH.inv())
-
-    /** 弹小按钮；同一颗球上再点一下就是收起它（不执行动作） */
-    private fun showMiniButton(action: ActionId) {
+    private fun showButtonState() {
         val bv = view ?: return
         if (hidden || !attached) return
-        // 球正在被拖 / 面板已经开着的时候不该弹
-        if (bv.phase !is Phase.Collapsed) return
-        val cfg = store.current
-        val ball = dp(cfg.ballSizeDp)
-        val size = miniSize()
-        val half = size / 2f
-        val gap = dp(10)
-        val u = info.usable
-
-        // 球在左半屏就往右弹、在右半屏就往左弹：永远朝屏幕内侧，不压到边缘手势区
-        val toRight = ballCenter.x <= u.centerX()
-        var cx = if (toRight) ballCenter.x + ball / 2f + gap + half
-        else ballCenter.x - ball / 2f - gap - half
-        if (cx - half < u.left || cx + half > u.right) {
-            cx = if (toRight) ballCenter.x - ball / 2f - gap - half
-            else ballCenter.x + ball / 2f + gap + half
-        }
-        cx = cx.coerceIn(u.left + half, (u.right - half).coerceAtLeast(u.left + half))
-        val cy = ballCenter.y.coerceIn(u.top + half, (u.bottom - half).coerceAtLeast(u.top + half))
-
-        val lp = miniParams
-        if (lp == null || miniView == null) {
-            val p = WindowManager.LayoutParams(
-                size.toInt().coerceAtLeast(1), size.toInt().coerceAtLeast(1),
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                miniFlags(cfg),
-                PixelFormat.TRANSLUCENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-                x = (cx - half).toInt()
-                y = (cy - half).toInt()
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            }
-            val mv = MiniButtonView(action)
-            if (!runCatching { wm.addView(mv, p) }.isSuccess) return
-            miniView = mv
-            miniParams = p
-            mv.playAppear()
-        } else {
-            val mv = miniView ?: return
-            lp.x = (cx - half).toInt()
-            lp.y = (cy - half).toInt()
-            runCatching { wm.updateViewLayout(mv, lp) }
-            mv.setAction(action)
-            mv.playAppear()
-        }
-        uiHandler.removeCallbacks(miniHide)
-        uiHandler.postDelayed(miniHide, MINI_SHOW_MS)
+        bv.showButtonState(openMs(), openInterpolator())
+        uiHandler.removeCallbacks(buttonRevert)
+        uiHandler.postDelayed(buttonRevert, BUTTON_SHOW_MS)
     }
 
-    /** @param fade true 时先播一个 90ms 的缩小淡出再摘窗（超时自动消失用） */
-    private fun hideMiniButton(fade: Boolean = false) {
-        uiHandler.removeCallbacks(miniHide)
-        val mv = miniView ?: return
-        miniView = null
-        miniParams = null
-        if (fade) {
-            mv.playDisappear { runCatching { wm.removeView(mv) } }
-        } else {
-            runCatching { wm.removeView(mv) }
-        }
-    }
-
-    /** 小按钮本体：一个圆 + 动作图标，按下时圆环变强调色 */
-    private inner class MiniButtonView(action: ActionId) : View(service) {
-        private var action = action
-        private var appear = 0f
-        private var pressed = false
-        /** 刚出现这段时间内的按下不认（免得弹出来那一笔被补派到按钮上，等于一点就开） */
-        private var armedAt = 0L
-        private var animator: ValueAnimator? = null
-        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-        fun setAction(id: ActionId) {
-            action = id
-            invalidate()
-        }
-
-        fun playAppear() {
-            armedAt = SystemClock.uptimeMillis() + MINI_ARM_MS
-            pressed = false
-            animator?.cancel()
-            if (appear >= 1f) {
-                invalidate()
-                return
-            }
-            val from = appear
-            animator = ValueAnimator.ofFloat(from, 1f).apply {
-                duration = MINI_IN_MS
-                interpolator = PathInterpolator(0.2f, 0.8f, 0.2f, 1f)
-                addUpdateListener {
-                    appear = it.animatedValue as Float
-                    invalidate()
-                }
-                start()
-            }
-        }
-
-        fun playDisappear(onEnd: () -> Unit) {
-            animator?.cancel()
-            val from = appear
-            animator = ValueAnimator.ofFloat(from, 0f).apply {
-                duration = MINI_OUT_MS
-                addUpdateListener {
-                    appear = it.animatedValue as Float
-                    invalidate()
-                }
-                addListener(object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) = onEnd()
-                })
-                start()
-            }
-        }
-
-        override fun onDetachedFromWindow() {
-            animator?.cancel()
-            animator = null
-            super.onDetachedFromWindow()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val p = appear.coerceIn(0f, 1f)
-            if (p <= 0.01f) return
-            val cfg = store.current
-            val half = min(width, height) / 2f
-            val scale = 0.74f + 0.26f * p
-            canvas.saveLayerAlpha(0f, 0f, width.toFloat(), height.toFloat(), (255 * p).toInt())
-            canvas.scale(scale, scale, half, half)
-            val r = half - 1.6f * density
-            fill.color = 0x38000000
-            canvas.drawCircle(half, half + 2f * density, r, fill)
-            fill.color = cfg.panelColor
-            canvas.drawCircle(half, half, r, fill)
-            ring.strokeWidth = 1.4f * density
-            ring.color = if (pressed) cfg.accentColor else (0x33 shl 24) or (cfg.iconColor and 0x00FFFFFF)
-            canvas.drawCircle(half, half, r - 0.9f * density, ring)
-            val g = min(width, height) * 0.46f
-            Glyphs.draw(canvas, glyphPaint, action, half - g / 2f, half - g / 2f, g, cfg.iconColor)
-            canvas.restore()
-        }
-
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    pressed = SystemClock.uptimeMillis() >= armedAt
-                    invalidate()
-                    return true
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    val inside = event.x >= 0f && event.y >= 0f &&
-                        event.x <= width.toFloat() && event.y <= height.toFloat()
-                    if (pressed && !inside) {
-                        pressed = false
-                        invalidate()
-                    }
-                    return true
-                }
-
-                MotionEvent.ACTION_UP -> {
-                    val fire = pressed && SystemClock.uptimeMillis() >= armedAt
-                    pressed = false
-                    invalidate()
-                    if (fire) {
-                        val id = action
-                        hideMiniButton()
-                        performTapAction(id)
-                    }
-                    return true
-                }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    pressed = false
-                    invalidate()
-                    return true
-                }
-            }
-            return true
-        }
+    private fun hideButtonState() {
+        uiHandler.removeCallbacks(buttonRevert)
+        view?.hideButtonState()
     }
 
     /** 球显形/隐身：只改可见性和可触摸标志，窗口不摘、不换尺寸，所以不会闪 */
@@ -871,6 +686,8 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
 
     fun expand(kind: PanelKind) {
         val bv = view ?: return
+        // 展开前先把"按钮态"收回来，否则面板一消失球会带着按钮的脸回来
+        hideButtonState()
         // 拖动期间一律不展开：任何来源（长按、单击、广播唤出）都不许把面板顶出来
         if (bv.phase is Phase.Dragging) return
         if (panelView != null) {
@@ -1076,14 +893,15 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
     override fun onBallTap() {
         val action = store.current.singleTap
         if (action == ActionId.NONE) return
-        // 小按钮还挂着：这一下就是"把它收回去"，不执行动作（这一下点击已经记过了）
-        if (miniView != null) {
-            hideMiniButton()
-            return
-        }
-        // 默认行为：第一下只弹小按钮，点它才执行。关掉这个开关就退回老样子（点了就执行）
-        if (store.current.tapShowsMiniButton) {
-            showMiniButton(action)
+        val bv = view
+        // 默认：第一下只把球化成按钮（不弹面板），点这个按钮才执行；关掉这个开关就退回"点了直接执行"
+        if (store.current.tapShowsMiniButton && bv != null) {
+            if (bv.buttonShown) {
+                hideButtonState()
+                performTapAction(action)
+            } else {
+                showButtonState()
+            }
             return
         }
         performTapAction(action)
@@ -1121,7 +939,7 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         applyLayout()
     }
 
-    override fun onBallDragStart() = hideMiniButton()
+    override fun onBallDragStart() = hideButtonState()
 
     override fun onBallDoubleTap() = runAction(store.current.doubleTap)
 
@@ -1428,11 +1246,7 @@ class OverlayHost(private val service: AccessibilityService) : FloatingView.Host
         /** 遮罩刚铺上的这段时间内，按下不算"点空白"（挡掉把面板点出来的那一笔被补派过来） */
         private const val SCRIM_GUARD_MS = 120L
 
-        /** 小快捷按钮自己消失（点球或点它都会立刻收） */
-        private const val MINI_SHOW_MS = 2600L
-        private const val MINI_IN_MS = 140L
-        private const val MINI_OUT_MS = 90L
-        /** 刚出现这段时间里不认按下 */
-        private const val MINI_ARM_MS = 90L
+        /** 按钮态（第一下点出来的那个按钮）多久没被点就自己变回球 */
+        private const val BUTTON_SHOW_MS = 2600L
     }
 }

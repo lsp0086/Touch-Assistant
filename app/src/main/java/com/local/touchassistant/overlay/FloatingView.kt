@@ -123,6 +123,16 @@ class FloatingView(
     private var morphFromBall = true
     private var appearAnimator: ValueAnimator? = null
     /**
+     * 收起态单击第一下的"按钮浮出"进度：0 = 球，1 = 按钮完全浮在球上。
+     * 球本身不消失、不换形状，只是把球面图标让位给浮出来的按钮 ——
+     * 上一版把整颗球"化形成按钮"（球淡出、按钮顶上）被用户点名否掉，改成叠加浮出。
+     */
+    private var buttonMorph = 0f
+    private var buttonAnimator: ValueAnimator? = null
+
+    /** 按钮是否已经浮出来（宿主用它判断"这一下单击由按钮消费，还是先浮按钮"） */
+    val buttonShown: Boolean get() = buttonMorph > 0.01f
+    /**
      * 入场保护截止时间：面板刚弹出来这一小会儿不认格子点击。
      * 目的是"开面板那一下的连点/余指"不要误点到格子上（尤其双击第二下会落在面板中心 = 收起）。
      */
@@ -281,6 +291,42 @@ class FloatingView(
         invalidate()
     }
 
+    /**
+     * 单击第一下：按钮从球面上浮出来（缩放 + 淡入，跟面板弹出同一条曲线/时长）。
+     * 球保持原样当底座，**不是**球变成按钮。
+     */
+    fun showButtonState(durationMs: Long, interpolator: Interpolator) {
+        if (panelOnly) return
+        animateButtonTo(1f, durationMs, interpolator)
+    }
+
+    /** 收回按钮（第二下点了按钮、开始弹面板、拖动、归零时都走这里） */
+    fun hideButtonState() {
+        if (panelOnly) return
+        if (buttonMorph <= 0f && buttonAnimator == null) return
+        animateButtonTo(0f, 130L, PathInterpolator(0.2f, 0.7f, 0.2f, 1f))
+    }
+
+    private fun animateButtonTo(target: Float, durationMs: Long, interpolator: Interpolator) {
+        buttonAnimator?.cancel()
+        buttonAnimator = null
+        if (durationMs <= 0L) {
+            buttonMorph = target
+            invalidate()
+            return
+        }
+        val from = buttonMorph
+        val anim = ValueAnimator.ofFloat(from, target)
+        anim.duration = durationMs
+        anim.interpolator = interpolator
+        anim.addUpdateListener {
+            buttonMorph = (it.animatedValue as Float).coerceIn(0f, 1f)
+            invalidate()
+        }
+        buttonAnimator = anim
+        anim.start()
+    }
+
     fun open(kind: PanelKind) {
         lastPanel = kind
         val current = phase
@@ -331,6 +377,9 @@ class FloatingView(
         swapAnimator = null
         appearAnimator?.cancel()
         appearAnimator = null
+        buttonAnimator?.cancel()
+        buttonAnimator = null
+        buttonMorph = 0f
         swapPulse = 1f
         cellAppear = 1f
         inputArmedAt = 0L
@@ -423,6 +472,7 @@ class FloatingView(
         val panel = panelSize()
         // 面板和球现在是两个独立窗口：各自的 t 恒为 0 / 1，不再有"一颗球长成面板"的中间态
         val t = if (panelOnly) 1f else 0f
+        val bm = if (panelOnly) 0f else buttonMorph.coerceIn(0f, 1f)
 
         val target = panelRect()
         // 面板和球不是同心的：球贴边时面板被往里挤，两个中心差几十 dp（实测 200dp 面板差 ~76dp）。
@@ -487,13 +537,50 @@ class FloatingView(
         //   · 换窗结束、窗口 alpha 从 0 淡到 1 的时候，球和图标是一起亮起来的
         val settledBall = phase is Phase.Collapsed || phase is Phase.Dragging || phase is Phase.Snapping
         if (settledBall && glyphFade > 0.01f) {
-            val alpha = (255 * glyphFade * idleFade).toInt().coerceIn(0, 255)
+            // 按钮浮出来时球面图标让位（球身不动，只淡掉图标）
+            val alpha = (255 * glyphFade * idleFade * (1f - bm)).toInt().coerceIn(0, 255)
             val custom = if (cfg.glyph == BallGlyph.CUSTOM) CustomGlyph.load(cfg.customGlyphPath) else null
             BallGlyphPainter.draw(canvas, cfg.glyph, cx, cy, size / 2f - pad, alpha, cfg.iconColor, custom)
         }
 
+        if (bm > 0.001f) drawButtonFace(canvas, cfg, cx, cy, size / 2f - pad, bm)
         if (t > 0.12f) drawCells(canvas, cfg, RectF(body), t)
         if (morphing) canvas.restore()
+        canvas.restore()
+    }
+
+    /**
+     * 浮在球面上的按钮：略小于球、带投影和强调色细环、中间画 singleTap 那个动作的图标。
+     * 缩放从 0.62 起（不是 0，读起来是"从球里顶出来"而不是"凭空画一个"），透明度跟随进度。
+     */
+    private fun drawButtonFace(canvas: Canvas, cfg: Config, cx: Float, cy: Float, ballR: Float, m: Float) {
+        val r = ballR * 0.86f
+        // 浮起的缩放：0.62 → 1.0，末段稍微收一点，避免"啪"地弹到满
+        val s = 0.62f + 0.38f * m
+        canvas.save()
+        canvas.scale(s, s, cx, cy)
+        fillPaint.style = Paint.Style.FILL
+        // 投影：让按钮读起来是"浮在球上"，不是贴在球面
+        fillPaint.color = Color.argb((90 * m).toInt().coerceIn(0, 255), 0, 0, 0)
+        canvas.drawCircle(cx, cy + 1.6f * density, r + 0.8f * density, fillPaint)
+        fillPaint.color = cfg.panelColor
+        fillPaint.alpha = 255
+        canvas.drawCircle(cx, cy, r, fillPaint)
+        // 强调色细环
+        strokePaint.style = Paint.Style.STROKE
+        strokePaint.strokeWidth = 1.6f * density
+        strokePaint.color = withAlpha(cfg.accentColor, 235)
+        canvas.drawCircle(cx, cy, r - 0.9f * density, strokePaint)
+        // 图标 = 单击动作
+        val action = cfg.singleTap
+        if (action != ActionId.NONE) {
+            val iconSize = r * 0.94f
+            Glyphs.draw(
+                canvas, iconPaint, action,
+                cx - iconSize / 2f, cy - iconSize / 2f, iconSize,
+                withAlpha(cfg.iconColor, (255 * m).toInt().coerceIn(0, 255))
+            )
+        }
         canvas.restore()
     }
 
